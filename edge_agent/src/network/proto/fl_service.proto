@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package bktraffic.fl.v1;
+
+// Set authorization to the agent's Bearer token and x-agent-id to request.agent_id.
+service FederatedService {
+  rpc GetRoundStatus(StatusRequest) returns (StatusResponse);
+  rpc DownloadGlobalModel(DownloadRequest) returns (GlobalModelResponse);
+  rpc UploadLocalUpdate(LocalUpdateRequest) returns (UploadResponse);
+}
+
+message StatusRequest {
+  string round_id = 1;
+  string agent_id = 2;
+  string current_model_version = 3;
+}
+
+message StatusResponse {
+  string round_id = 1;
+  // One of IDLE, COLLECTING, AGGREGATING, or COMMITTED.
+  string state = 2;
+  int32 min_clients = 3;
+  int32 collected_clients = 4;
+  // Unix timestamp in seconds.
+  int64 deadline_unix = 5;
+  string message = 6;
+  bool training_active = 7;
+  string target_model_version = 8;
+  // Unix timestamp in milliseconds. Zero when no round is open.
+  int64 deadline_unix_ms = 9;
+}
+
+message DownloadRequest {
+  string round_id = 1;
+  string agent_id = 2;
+}
+
+message GlobalModelResponse {
+  string round_id = 1;
+  bytes model_weights = 2;
+  string model_hash = 3;
+  // Unix timestamp in seconds.
+  int64 created_at_unix = 4;
+  string model_version = 5;
+  double proximal_mu = 6;
+  double learning_rate = 7;
+  int32 local_epochs = 8;
+  int32 batch_size = 9;
+}
+
+message LocalUpdateRequest {
+  string round_id = 1;
+  string agent_id = 2;
+  bytes model_weights = 3;
+  int32 num_samples = 4;
+  float local_loss = 5;
+  string update_hash = 6;
+  optional float baseline_loss = 7;
+}
+
+message UploadResponse {
+  bool accepted = 1;
+  string message = 2;
+  string round_id = 3;
+}

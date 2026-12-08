@@ -1,0 +1,17 @@
+--index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://pypi.org/simple
+torch==2.13.0+cpu; python_version < "3.11"
+torch==2.15.0+cpu; python_version >= "3.11"
+aiosqlite>=0.20,<1
+apscheduler>=3.11,<4
+fastapi>=0.115,<1
+grpcio>=1.86.0
+grpcio-tools>=1.86.0
+httpx>=0.27,<1
+protobuf>=7.35.1,<8
+pydantic>=2,<3
+pyyaml>=6,<7
+tzdata
+uvicorn>=0.32,<1
+pytest>=8,<10
+pytest-asyncio>=0.25,<2

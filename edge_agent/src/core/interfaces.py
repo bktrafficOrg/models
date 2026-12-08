@@ -1,0 +1,60 @@
+"""Contracts consumed by the API and model workers."""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime
+
+from torch import Tensor
+
+from ..domain.models import CameraPayload, NodeMetadata
+
+
+@dataclass(frozen=True)
+class TrafficFrame:
+    bucket_time: datetime
+    features: Tensor
+    observed: Tensor
+    valid: Tensor
+    versions: tuple[int, ...]
+
+
+class BaseDataProvider(ABC):
+    @abstractmethod
+    async def ingest(self, payload: CameraPayload) -> float:
+        """Record the camera observation and return its normalized speed."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def sync_metadata(self, nodes: list[NodeMetadata]) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def aggregate_bucket(self, bucket_time: datetime) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def load_frames(
+        self, start: datetime, end: datetime, *, limit: int | None = None
+    ) -> list[TrafficFrame]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def has_submission(self, round_id: int, deadline_ms: int) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def log_training(
+        self, round_id: int, deadline_ms: int, model_version: str, num_samples: int,
+        train_loss: float, baseline_loss: float, accepted: bool
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def clean_old_records(self, now: datetime) -> None:
+        raise NotImplementedError
+
+
+class BasePredictor(ABC):
+    @abstractmethod
+    def predict(self, features: Tensor, edge_index: Tensor) -> Tensor:
+        raise NotImplementedError

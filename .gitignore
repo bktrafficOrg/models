@@ -1,0 +1,70 @@
+# ==========================================
+# Secrets & Real Config Files
+# ==========================================
+.env
+.env.*
+!.env.example
+**/config/settings.yaml
+**/config/server.yaml
+!**/config/*.example.yaml
+!**/config/*.sample.yaml
+*credentials*.json
+*secret*
+
+# ==========================================
+# Runtime Data, SQLite & Checkpoints
+# ==========================================
+**/data/
+**/bktraffic-data/
+**/checkpoints/
+**/bktraffic-fl-checkpoints/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.pt
+*.pth
+*.onnx
+*.ckpt
+remote_config.json
+
+# ==========================================
+# Python & Virtual Environments
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ==========================================
+# Logs & Temp Files
+# ==========================================
+*.log
+logs/
+tmp/
+temp/
+
+# ==========================================
+# OS & IDE
+# ==========================================
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

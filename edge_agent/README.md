@@ -1,0 +1,65 @@
+# BKTraffic Edge Agent
+
+Edge Agent nhận quan sát từ camera qua loopback, lưu SQLite, chuẩn hóa theo lưới 15 phút, dự báo sáu mốc và tham gia vòng FedProx qua gRPC.
+
+## Chạy
+
+Đặt `AGENT_ID`, `AGENT_API_KEY` và `NESTJS_BASE_URL` (hoặc `BACKEND_URL`) trong môi trường hoặc cung cấp các giá trị tương ứng trong tệp tùy chọn `config/settings.yaml`. Nếu server dùng chế độ `MANUAL`, admin cần cấp quyền cho agent trên server đó. HTTP và gRPC dùng cùng ID và khóa API. Agent bỏ qua `grpc_agent_id`, `grpc_token` và các biến môi trường tương ứng trong cấu hình cũ.
+
+Agent tải topology v1 khi khởi động qua `GET /api/agents/me/topology` với khóa API. Agent lưu `topology_cache.json` bên cạnh `local_traffic.db` và dùng bản lưu khi Control Plane tạm thời gián đoạn. Lần chạy đầu cần kết nối được Control Plane để tạo cache. Sau đó Agent kiểm tra ETag mỗi 15 phút và đồng bộ lại SQLite khi dữ liệu thay đổi. Dữ liệu đã ghi giữ liên kết với UUID của node khi chỉ số thay đổi.
+
+Từ thư mục gốc repo, chạy trên Linux:
+
+```bash
+docker compose -f edge_agent/compose.yaml up --build -d
+```
+
+Hoặc chạy trực tiếp trong môi trường ảo Python:
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install -r edge_agent/requirements.txt
+python -m edge_agent.src.main
+```
+
+`Dockerfile` dùng Python 3.10 slim. Cả Docker và pip dùng wheel PyTorch `+cpu` từ index chính thức. Python 3.10 dùng PyTorch 2.13.0 CPU, còn Python 3.11 trở lên dùng 2.15.0 CPU khi có wheel cho nền tảng.
+
+Các biến môi trường viết hoa ghi đè các trường YAML cùng tên. `EDGE_CONFIG_PATH` chọn đường dẫn tệp YAML tùy chọn. NestJS có thể cung cấp địa chỉ gRPC qua topology khi đặt `FL_SERVER_ADDR`. Địa chỉ được lưu cùng topology để dùng khi mất kết nối. `GRPC_FL_SERVER` trong môi trường ghim địa chỉ, còn `grpc_fl_server` trong YAML là giá trị dự phòng. Khi chưa có địa chỉ gRPC, agent vẫn tiếp nhận dữ liệu và chờ địa chỉ trước khi tham gia FL. SQLite mặc định dùng `/app/data/local_traffic.db`.
+
+Edge Agent gọi `GET /agents/:id/nodes` định kỳ để đọc chế độ FL và duy trì tín hiệu kết nối. Chu kỳ `metadata_sync_seconds` mặc định là 30 giây và được giới hạn ở 30 giây để duy trì tín hiệu kết nối trong Console. Control Plane mặc định báo mất kết nối sau 5 phút kể từ lần liên lạc hợp lệ gần nhất.
+
+## Camera API
+
+`GET http://127.0.0.1:8080/health` trả trạng thái tiến trình. Camera gửi timestamp ISO 8601 có múi giờ và tốc độ km/h:
+
+```bash
+curl http://127.0.0.1:8080/internal/traffic-data \
+  -H 'Content-Type: application/json' \
+  -d '{"node_idx":0,"timestamp":"2026-12-06T10:02:00+07:00","raw_speed":27.5}'
+```
+
+Có thể gửi `node_id` thay cho `node_idx`. API trả 422 cho nút chưa có tốc độ thông thoáng hợp lệ. Dữ liệu thô và bucket được giữ mặc định 3 và 14 ngày.
+
+## Tích hợp
+
+- NestJS nhận dự báo tại `POST /nodes/submissions` với JSON `{"submissions": [...]}` theo backend trong workspace. Đổi `predictions_path` thành `/edge-nodes/predictions` khi dịch vụ đích triển khai đường dẫn đó. `nestjs_auth` hỗ trợ `x-api-key` hoặc `bearer`.
+- Mô hình Edge dùng ba đặc trưng của schema v1. Mô hình chỉ phát dự báo sau khi nạp được checkpoint và có dữ liệu camera hợp lệ trong cửa sổ đang xét.
+- Agent lưu loss đối chứng vào SQLite và gửi trường protobuf `baseline_loss`. FL Server dùng trường này khi Quality Gate chạy ở chế độ `RATIO` hoặc `BOTH`. Với kết nối từ xa qua proxy gRPC có TLS, đặt `grpc_tls: true`.
+- Cron gom dữ liệu tại phút 01, 16, 31 và 46. Các bucket được lưu theo UTC và đặc trưng giờ dùng múi giờ cấu hình.
+
+## Sinh bindings và kiểm thử
+
+Từ thư mục gốc repo:
+
+```bash
+python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out=. edge_agent/src/network/proto/fl_service.proto
+python -m pytest -v edge_agent/tests
+docker compose -f edge_agent/compose.yaml config --quiet
+```
+
+
+## Chế độ tham gia FL
+
+Control plane trả `flMode` cùng metadata node. Edge kiểm tra chế độ trước mỗi lượt FL. `PUBLIC` đồng bộ mô hình khi server cho phép. `PRIVATE` tiếp tục nhận dữ liệu, tạo bucket và chạy dự báo ngay trên thiết bị. Có thể đọc dự báo mới nhất qua `GET /internal/predictions` trên địa chỉ loopback. Agent vẫn đọc metadata từ NestJS để chuẩn hóa tốc độ.
+
+Để dự báo khi chưa từng tải mô hình, đặt `local_model_path` trỏ đến PyTorch state dict tương thích hoặc đặt `local_training_epochs` lớn hơn 0 để học từ các bucket đã có. Mặc định huấn luyện cục bộ tắt. Các mẫu huấn luyện cần 10 bucket liên tiếp có dữ liệu phù hợp.

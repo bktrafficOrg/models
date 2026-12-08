@@ -1,0 +1,144 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import aiosqlite
+import httpx
+import pytest
+import torch
+
+from edge_agent.src.api.local_server import create_app
+from edge_agent.src.core.constants import BUCKET
+from edge_agent.src.domain.models import CameraPayload, Config, NodeMetadata, Topology
+from edge_agent.src.providers.preprocessor import inference_features
+from edge_agent.src.providers.sqlite_provider import SQLiteProvider
+
+START = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+GRAPH = Topology(nodes={0: "one", 1: "two"}, edge_index=([0, 1], [1, 0]))
+
+
+@pytest.mark.asyncio
+async def test_named_topology_reopens_legacy_sqlite(tmp_path: Path) -> None:
+    path = tmp_path / "traffic.db"
+    async with SQLiteProvider(path, GRAPH, zone=ZoneInfo("UTC")):
+        pass
+
+    topology = Topology.model_validate_json(
+        '{"nodes":{"0":{"id":"one","name":"North Road"},"1":"two"},'
+        '"edge_index":[[0,1],[1,0]]}'
+    )
+    assert topology.nodes == GRAPH.nodes
+    assert topology.edge_index == GRAPH.edge_index
+    assert topology.node_records[0].name == "North Road"
+    async with SQLiteProvider(path, topology, zone=ZoneInfo("UTC")):
+        pass
+
+
+def node(name: str, version: int = 1, speed: float = 50.0) -> NodeMetadata:
+    return NodeMetadata(nodeId=name, freeFlowSpeed=speed, freeFlowVersion=version)
+
+
+def camera(index: int, speed: float, ts: datetime) -> CameraPayload:
+    return CameraPayload(node_idx=index, timestamp=ts, raw_speed=speed)
+
+
+@pytest.mark.asyncio
+async def test_resample_and_all_imputation_tiers(tmp_path: Path) -> None:
+    path = tmp_path / "traffic.db"
+    async with SQLiteProvider(path, GRAPH, zone=ZoneInfo("UTC")) as provider:
+        await provider.sync_metadata([node("one"), node("two")])
+        await provider.ingest(camera(0, 10.0, START - timedelta(minutes=10)))
+        await provider.ingest(camera(0, 30.0, START - timedelta(minutes=2)))
+        await provider.ingest(camera(1, 50.0, START))
+        await provider.aggregate_bucket(START)
+        for offset in (1, 2, 5):
+            bucket = START + offset * BUCKET
+            await provider.ingest(camera(1, 40.0, bucket - timedelta(minutes=5)))
+            await provider.aggregate_bucket(bucket)
+        await provider.aggregate_bucket(START + 6 * BUCKET)
+
+        frames = await provider.load_frames(START, START + 6 * BUCKET)
+        assert [frame.features[0, 0].item() for frame in frames] == pytest.approx(
+            [0.4, 0.4, 0.8, 1.0, 1.0]
+        )
+        assert [frame.observed[0].item() for frame in frames] == [True, False, False, False, False]
+        assert frames[0].observed.tolist() == [True, False]
+        assert frames[-1].observed.tolist() == [False, False]
+
+    async with aiosqlite.connect(path) as connection:
+        async with connection.execute("PRAGMA journal_mode") as cursor:
+            assert await cursor.fetchone() == ("wal",)
+
+
+@pytest.mark.asyncio
+async def test_version_change_invalidates_only_affected_node(tmp_path: Path) -> None:
+    async with SQLiteProvider(tmp_path / "v.db", GRAPH, zone=ZoneInfo("UTC")) as provider:
+        await provider.sync_metadata([node("one"), node("two")])
+        for index in GRAPH.nodes:
+            await provider.ingest(camera(index, 20.0, START - timedelta(minutes=1)))
+        await provider.aggregate_bucket(START)
+        await provider.ingest(camera(0, 10.0, START + timedelta(minutes=1)))
+        await provider.sync_metadata([node("one", 2, speed=100.0)])
+        await provider.sync_metadata([node("one", 1, speed=50.0)])
+        await provider.ingest(camera(0, 40.0, START + timedelta(minutes=2)))
+        await provider.aggregate_bucket(START + BUCKET)
+        old, new = await provider.load_frames(START, START + BUCKET)
+        assert old.valid.tolist() == [False, True]
+        assert old.observed.tolist() == [False, True]
+        assert new.features[0, 0].item() == pytest.approx(0.4)
+        assert new.versions == (2, 1)
+        assert inference_features([]) is None
+        padded = inference_features([new])
+        assert padded is not None and padded.shape == (1, 2, 4, 3)
+        torch.testing.assert_close(padded[0, :, 0], padded[0, :, -1])
+
+
+@pytest.mark.asyncio
+async def test_camera_api_requires_metadata_and_clamps_ratio(tmp_path: Path) -> None:
+    async with SQLiteProvider(tmp_path / "api.db", GRAPH, zone=ZoneInfo("UTC")) as provider:
+        transport = httpx.ASGITransport(app=create_app(provider))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            payload = {"node_id": "one", "timestamp": START.isoformat(), "raw_speed": 90.0}
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.post("/internal/traffic-data", json=payload)).status_code == 422
+            await provider.sync_metadata([node("one")])
+            response = await client.post("/internal/traffic-data", json=payload)
+            assert response.status_code == 201
+            assert response.json() == {"speed_ratio": 1.5}
+            response = await client.post("/internal/traffic-data", json={**payload, "node_idx": 0})
+            assert response.status_code == 422
+
+
+def test_configuration_environment_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    current = Path(__file__).resolve().parents[1] / "config/settings.yaml"
+    monkeypatch.setenv("LOCAL_INGEST_PORT", "8092")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "edge.db"))
+    monkeypatch.setenv("AGENT_API_KEY", "test-only")
+    config = Config.load(current)
+    assert config.local_ingest_port == 8092
+    assert config.db_path == tmp_path / "edge.db"
+    assert config.agent_api_key.get_secret_value() == "test-only"
+
+
+def test_configuration_boots_without_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for field in Config.model_fields:
+        monkeypatch.delenv(field.upper(), raising=False)
+    monkeypatch.delenv("BACKEND_URL", raising=False)
+    missing = tmp_path / "settings.yaml"
+    with pytest.raises(ValueError, match="AGENT_ID, AGENT_API_KEY, NESTJS_BASE_URL"):
+        Config.load(missing)
+    monkeypatch.setenv("AGENT_ID", "agent")
+    monkeypatch.setenv("AGENT_API_KEY", "test-only")
+    monkeypatch.setenv("BACKEND_URL", "https://control.example")
+    config = Config.load(missing)
+    assert str(config.nestjs_base_url) == "https://control.example/"
+    assert config.db_path == Path("/app/data/local_traffic.db")
+    assert config.training_poll_seconds == config.metadata_sync_seconds == 30
+    assert config.grpc_target(None) == ""
+    assert config.grpc_target("dynamic:50051") == "dynamic:50051"
+
+    monkeypatch.setenv("NESTJS_BASE_URL", "https://primary.example")
+    monkeypatch.setenv("GRPC_FL_SERVER", "pinned:50051")
+    config = Config.load(missing)
+    assert str(config.nestjs_base_url) == "https://primary.example/"
+    assert config.grpc_target("dynamic:50051") == "pinned:50051"

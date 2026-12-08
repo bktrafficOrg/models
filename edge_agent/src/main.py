@@ -1,0 +1,220 @@
+"""Run the camera API and background workers on one asyncio loop."""
+
+import asyncio
+import logging
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zoneinfo import ZoneInfo
+
+import httpx
+import torch
+import uvicorn
+from pydantic import ValidationError
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import FastAPI
+
+from .api.local_server import create_app
+from .core.constants import MAX_METADATA_SYNC_SECONDS
+from .core.runtime_state import RuntimeState, run_cpu
+from .domain.models import PROJECT_ROOT, Config, TopologyCache
+from .network.grpc_client import GrpcClient
+from .network.http_client import HttpClient
+from .providers.sqlite_provider import SQLiteProvider
+from .workers.aggregator_job import AggregatorJob
+from .workers.inference_job import InferenceJob
+from .workers.training_job import TrainingJob
+
+_LOGGER = logging.getLogger(__name__)
+
+
+async def _periodic(name: str, action: Callable[[], Awaitable[None]], interval: int) -> None:
+    while True:
+        try:
+            await action()
+        except Exception:
+            _LOGGER.exception("%s failed", name)
+        await asyncio.sleep(interval)
+
+
+async def _aggregate_on_signal(job: AggregatorJob, trigger: asyncio.Event) -> None:
+    while True:
+        await trigger.wait()
+        trigger.clear()
+        try:
+            await job.run_once()
+        except Exception:
+            _LOGGER.exception("Aggregation failed")
+
+
+def _read_topology_cache(path: Path, config: Config) -> TopologyCache | None:
+    try:
+        cache = TopologyCache.model_validate_json(path.read_bytes())
+        if (
+            cache.topology.agent_id == config.agent_id
+            and cache.backend_url == str(config.nestjs_base_url)
+        ):
+            return cache
+    except FileNotFoundError:
+        pass
+    except (OSError, ValidationError):
+        _LOGGER.warning("Could not read topology cache at %s", path)
+    return None
+
+
+def _write_topology_cache(path: Path, cache: TopologyCache) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        staging = Path(temporary.name)
+        try:
+            temporary.write(cache.model_dump_json(by_alias=True).encode("utf-8"))
+            temporary.close()
+            staging.replace(path)
+        finally:
+            staging.unlink(missing_ok=True)
+
+
+async def _startup_topology(
+    http: HttpClient, cached: TopologyCache | None
+) -> tuple[TopologyCache, bool]:
+    try:
+        latest = await http.pull_topology(cached.etag if cached else None)
+    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            if status not in (408, 429) and status < 500:
+                raise
+        if cached is None:
+            raise RuntimeError("Could not fetch topology and no usable topology cache exists") from exc
+        _LOGGER.warning("Control plane unavailable. Using cached topology.")
+        return cached, False
+    if latest is not None:
+        return latest, True
+    if cached is None:
+        raise RuntimeError("Control plane returned 304 without a topology cache")
+    return cached, False
+
+
+def application(config: Config) -> FastAPI:
+    zone = ZoneInfo(config.timezone)
+    provider = SQLiteProvider(
+        config.db_path, zone=zone, raw_retention_days=config.raw_retention_days,
+        aggregate_retention_days=config.aggregate_retention_days,
+    )
+
+    cache_path = config.db_path.with_name("topology_cache.json")
+    state = RuntimeState()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        async with provider, httpx.AsyncClient() as session:
+            http = HttpClient(config, session)
+            cached = await run_cpu(lambda: _read_topology_cache(cache_path, config))
+            current, updated = await _startup_topology(http, cached)
+            topology = current.topology
+            await provider.apply_topology(topology, topology.metadata())
+            if updated:
+                await run_cpu(lambda: _write_topology_cache(cache_path, current))
+            state.fl_mode = topology.fl_mode
+            grpc_client = GrpcClient(config)
+            await grpc_client.set_server_address(topology.fl_server_addr)
+            try:
+                sync_lock = asyncio.Lock()
+
+                async def refresh_metadata() -> None:
+                    async with sync_lock:
+                        metadata = await http.get_metadata()
+                        state.fl_mode = metadata.fl_mode
+
+                aggregator = AggregatorJob(provider, state)
+                inference = InferenceJob(
+                    provider, state, topology, http, config.confidence, refresh_metadata
+                )
+                training = TrainingJob(provider, state, topology, grpc_client, config, http=http)
+
+                async def poll_topology() -> None:
+                    nonlocal current
+                    latest = await http.pull_topology(current.etag)
+                    if latest is None:
+                        return
+                    graph = latest.topology
+                    async with state.topology_lock:
+                        await provider.apply_topology(graph, graph.metadata())
+                        previous = current.topology
+                        if graph.nodes != previous.nodes or graph.edge_index != previous.edge_index:
+                            inference.set_topology(graph)
+                            training.set_topology(graph)
+                            state.latest_predictions = []
+                        if await grpc_client.set_server_address(graph.fl_server_addr):
+                            state.global_model_version = ""
+                        await run_cpu(lambda: _write_topology_cache(cache_path, latest))
+                        current = latest
+
+                async def poll_training() -> None:
+                    try:
+                        await refresh_metadata()
+                    except httpx.HTTPError as exc:
+                        _LOGGER.warning("FL policy refresh failed: %s", type(exc).__name__)
+                        if state.fl_mode != "PRIVATE":
+                            return
+                    async with state.topology_lock:
+                        if state.fl_mode == "PRIVATE" or grpc_client.has_target:
+                            await training.run_once()
+
+                trigger = asyncio.Event()
+
+                async def notify_aggregator() -> None:
+                    trigger.set()
+
+                scheduler = AsyncIOScheduler(timezone=zone)
+                scheduler.add_job(
+                    notify_aggregator, CronTrigger(minute="1,16,31,46", second=0, timezone=zone),
+                    coalesce=True, max_instances=1,
+                )
+                scheduler.start()
+                trigger.set()
+
+                async def watch_topology() -> None:
+                    await asyncio.sleep(config.topology_poll_interval_sec)
+                    await _periodic("topology sync", poll_topology, config.topology_poll_interval_sec)
+
+                workers = [
+                    asyncio.create_task(watch_topology()),
+                    asyncio.create_task(_periodic(
+                        "metadata sync", refresh_metadata,
+                        min(config.metadata_sync_seconds, MAX_METADATA_SYNC_SECONDS),
+                    )),
+                    asyncio.create_task(_aggregate_on_signal(aggregator, trigger)),
+                    asyncio.create_task(inference.run()),
+                    asyncio.create_task(_periodic(
+                        "training poll", poll_training, config.training_poll_seconds
+                    )),
+                ]
+                try:
+                    yield
+                finally:
+                    scheduler.shutdown(wait=False)
+                    for worker in workers:
+                        worker.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+            finally:
+                await grpc_client.close()
+
+    return create_app(provider, lifespan=lifespan, predictions=lambda: state.latest_predictions)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
+    settings = Path(os.environ.get("EDGE_CONFIG_PATH", PROJECT_ROOT / "config/settings.yaml"))
+    config = Config.load(settings)
+    torch.set_num_threads(config.torch_threads)
+    uvicorn.run(application(config), host=config.local_ingest_host, port=config.local_ingest_port)
+
+
+if __name__ == "__main__":
+    main()
