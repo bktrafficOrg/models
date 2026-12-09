@@ -6,7 +6,7 @@ from urllib.parse import quote
 import httpx
 
 from ..core.constants import MAX_PREDICTION_BATCH, SCHEMA_VERSION
-from ..domain.models import Config, MetadataResponse, PredictionRecord, PulledTopology, TopologyCache
+from ..domain.models import Config, PulledMetadata, PredictionRecord, PulledTopology, TopologyCache
 
 
 class HttpClient:
@@ -41,10 +41,15 @@ class HttpClient:
             topology=topology,
         )
 
-    async def get_metadata(self) -> MetadataResponse:
-        path = f"/agents/{quote(self._config.agent_id, safe='')}/nodes"
-        response = await self._request("GET", path)
-        return MetadataResponse.model_validate(response.json())
+    async def get_metadata(self) -> PulledMetadata:
+        try:
+            response = await self._request("GET", "/api/agents/me/metadata")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            path = f"/agents/{quote(self._config.agent_id, safe='')}/nodes"
+            response = await self._request("GET", path)
+        return PulledMetadata.model_validate(response.json())
 
     async def report_training_metrics(self, report: dict[str, object]) -> None:
         path = f"/agents/{quote(self._config.agent_id, safe='')}/training-metrics"

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite
@@ -223,33 +222,18 @@ class RemoteConfig:
     round: RoundConfig
     fedprox: FedProxConfig
     quality_gate: QualityConfig
-    local_training_cron: str | None = None
-    local_training_epochs: int | None = None
 
     def __post_init__(self) -> None:
         _validate_count("configVersion", self.version)
         if type(self.training_enabled) is not bool:
             raise ValueError("training_enabled must be a boolean")
 
-        if self.local_training_cron is not None:
-            cron = self.local_training_cron
-            if not isinstance(cron, str) or len(cron) > 128 or not all(
-                re.fullmatch(r"(?:\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?|[a-z]+(?:-[a-z]+)?", part, re.I)
-                for field in cron.split() for part in field.split(",")
-            ):
-                raise ValueError("local_training_cron must be a five-field crontab expression")
-            CronTrigger.from_crontab(cron)
-        if self.local_training_epochs is not None:
-            _validate_count("local_training_epochs", self.local_training_epochs)
 
     @classmethod
     def from_mapping(cls, raw: object) -> Self:
         """Validate a configuration snapshot from the control plane."""
         if not isinstance(raw, Mapping):
             raise ValueError("Remote configuration must be a JSON object")
-        if any(key in raw and raw[key] is None
-               for key in ("local_training_cron", "local_training_epochs")):
-            raise ValueError("Local training configuration fields must not be null")
         try:
             return cls(
                 version=raw["configVersion"],
@@ -257,9 +241,6 @@ class RemoteConfig:
                 round=RoundConfig(**_config_section(raw, "round")),
                 fedprox=FedProxConfig(**_config_section(raw, "fedprox")),
                 quality_gate=QualityConfig(**_config_section(raw, "quality_gate")),
-                **{key: raw[key] for key in ("local_training_cron", "local_training_epochs")
-                   if key in raw},
-
             )
         except (KeyError, TypeError, OverflowError) as exc:
             raise ValueError("Invalid remote configuration fields") from exc

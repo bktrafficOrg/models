@@ -272,16 +272,18 @@ async def test_http_metadata_uses_configured_endpoint(base_url: str) -> None:
 
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        assert request.url == httpx.URL(base_url + "/agents/edge%2Fone/nodes")
-        assert request.url.raw_path == b"/agents/edge%2Fone/nodes"
+        assert request.url == httpx.URL(base_url + "/api/agents/me/metadata")
+        assert request.url.raw_path == b"/api/agents/me/metadata"
         assert request.headers["x-api-key"] == "test-key"
-        return httpx.Response(200, json={"flMode": "PRIVATE", "localTrainingEpochs": 7, "nodes": []})
+        return httpx.Response(200, json={"flMode": "PRIVATE", "localTrainingEpochs": 7, "localTrainingCron": "15 4 * * *",
+            "futureField": True, "nodes": []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
         metadata = await HttpClient(config, session).get_metadata()
 
     assert metadata.fl_mode == "PRIVATE"
     assert metadata.local_training_epochs == 7
+    assert metadata.local_training_cron == "15 4 * * *"
     assert metadata.nodes == []
 
 

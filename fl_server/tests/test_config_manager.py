@@ -289,26 +289,3 @@ def test_loads_environment_without_yaml(
     config = LocalConfig.from_env_and_optional_yaml()
     assert config.checkpoint_dir == Path("/app/models")
     assert config.fallback_config_path == Path("/app/models/cached.json")
-
-
-def test_local_training_settings_are_independent_of_round_settings() -> None:
-    snapshot = _snapshot(1, enabled=False)
-    snapshot.update(local_training_cron="15 4 * * mon-fri", local_training_epochs=7)
-    config = RemoteConfig.from_mapping(snapshot)
-    assert config.local_training_cron == "15 4 * * mon-fri"
-    assert config.local_training_epochs == 7
-    assert config.fedprox.local_epochs == 3
-
-
-@pytest.mark.parametrize(("field", "value"), [
-    ("local_training_cron", "60 3 * * *"),
-    ("local_training_cron", "0 3 * jan/2 *"),
-    ("local_training_cron", None),
-    ("local_training_epochs", "5"),
-    ("local_training_epochs", 0),
-])
-def test_invalid_local_training_settings_are_rejected(field, value) -> None:
-    snapshot = _snapshot(1, enabled=False)
-    snapshot[field] = value
-    with pytest.raises(ValueError):
-        RemoteConfig.from_mapping(snapshot)

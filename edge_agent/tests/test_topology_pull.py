@@ -138,6 +138,7 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
         return httpx.Response(200, headers={"ETag": etag}, json={
             "agentId": "agent", "schemaVersion": "v1", "flMode": "PUBLIC",
             "flServerAddr": "legacy:50051", "fl_servers": advertised,
+            "futureField": True,
             "nodes": {"0": {
                 "id": "node", "coordinates": [], "freeFlowSpeed": 50, "freeFlowVersion": 1,
             }},

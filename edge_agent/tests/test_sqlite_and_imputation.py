@@ -150,7 +150,8 @@ def test_configuration_environment_override(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setenv("AGENT_API_KEY", "test-only")
     config = Config.load(current)
     assert config.local_ingest_port == 8092
-    assert config.local_training_epochs == config.effective_local_training_epochs(7) == 8
+    assert config.local_training_epochs == config.effective_local_training_epochs(None) == 8
+    assert config.effective_local_training_epochs(7) == 7
     assert config.db_path == tmp_path / "edge.db"
     assert config.agent_api_key.get_secret_value() == "test-only"
 
