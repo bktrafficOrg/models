@@ -26,6 +26,8 @@ services:
       - HTTP_RETRIES
       - TORCH_THREADS
       - CONFIDENCE
+      - GRPC_FL_SERVER
+      - GRPC_PREFER_IPV6
     volumes:
       - ./config:/app/config:ro
       - ./data:/app/data

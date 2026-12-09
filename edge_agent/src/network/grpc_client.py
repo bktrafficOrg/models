@@ -3,6 +3,9 @@
 from hashlib import sha256
 from hmac import compare_digest
 from io import BytesIO
+import ipaddress
+import os
+import socket
 from typing import Any
 
 import grpc
@@ -54,20 +57,78 @@ class GrpcClient:
             self._channel = self._create_channel()
         return FederatedServiceStub(self._channel)
 
+    def _parse_target(self) -> tuple[str, int]:
+        target = self._target.strip()
+        if target.startswith("["):
+            closing_bracket = target.find("]")
+            if closing_bracket > 1 and target[closing_bracket + 1:].startswith(":"):
+                host = target[1:closing_bracket]
+                port_text = target[closing_bracket + 2:]
+            else:
+                raise ValueError(f"Invalid gRPC target: {target!r}")
+        else:
+            host, separator, port_text = target.rpartition(":")
+            if not separator or not host:
+                raise ValueError(f"Invalid gRPC target: expected host:port, got {target!r}")
+            host = host.strip()
+        try:
+            port = int(port_text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid gRPC port in target: {target!r}") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError(f"Invalid gRPC port in target: {target!r}")
+        return host, port
+
+    @staticmethod
+    def _format_resolved_target(host: str, port: int) -> str:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if isinstance(address, ipaddress.IPv6Address):
+            return f"[{host}]:{port}"
+        return f"{host}:{port}"
+
+    def _resolve_host(self, host: str, port: int) -> str:
+        try:
+            literal = ipaddress.ip_address(host)
+        except ValueError:
+            literal = None
+
+        if isinstance(literal, ipaddress.IPv4Address):
+            return str(literal)
+        if isinstance(literal, ipaddress.IPv6Address):
+            return str(literal)
+
+        prefer_ipv6 = os.getenv("GRPC_PREFER_IPV6", "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        family = socket.AF_INET6 if prefer_ipv6 else socket.AF_INET
+        resolved = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        if not resolved:
+            family_name = "IPv6" if prefer_ipv6 else "IPv4"
+            raise socket.gaierror(f"Could not resolve {host} to {family_name}")
+        return resolved[0][4][0]
+
     def _create_channel(self) -> grpc.aio.Channel:
         config = self._config
+        host, port = self._parse_target()
+        resolved_host = self._resolve_host(host, port)
+        target = self._format_resolved_target(resolved_host, port)
         options = (
             ("grpc.max_send_message_length", MAX_GRPC_BYTES),
             ("grpc.max_receive_message_length", MAX_GRPC_BYTES),
         )
         interceptors = (SchemaVersionInterceptor(),)
-        if config.grpc_tls:
+        use_tls = config.grpc_tls or port == 443
+        if use_tls:
+            secure_options = options + (("grpc.ssl_target_name_override", host),)
             return grpc.aio.secure_channel(
-                self._target, grpc.ssl_channel_credentials(),
-                options=options, interceptors=interceptors,
+                target, grpc.ssl_channel_credentials(),
+                options=secure_options, interceptors=interceptors,
             )
         return grpc.aio.insecure_channel(
-            self._target, options=options, interceptors=interceptors
+            target, options=options, interceptors=interceptors
         )
 
     @property

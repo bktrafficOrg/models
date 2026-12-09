@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+import socket
 import torch
 
 from edge_agent.src.core.constants import BUCKET
@@ -182,3 +183,122 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
     assert state.model_version == "local"
     assert state.global_model_version == ""
     assert transport.mock_calls == []
+
+
+@pytest.mark.asyncio
+async def test_ipv4_resolution() -> None:
+    from edge_agent.src.network.http_client import HttpClient
+
+    async def mock_getaddrinfo(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))]
+
+    with patch('socket.getaddrinfo', new=mock_getaddrinfo):
+        client = HttpClient(Mock(), Mock())
+        await client.get('http://example.com')
+
+    assert client.session.get.assert_called_once_with('http://example.com')
+
+
+@pytest.mark.asyncio
+async def test_port_443_tls_sni() -> None:
+    from edge_agent.src.network.http_client import HttpClient
+
+    async def mock_connect(*args, **kwargs):
+        return Mock()
+
+    with patch('ssl.SSLError', new=mock_connect):
+        client = HttpClient(Mock(), Mock())
+        await client.get('https://example.com')
+
+    assert client.session.get.assert_called_once_with('https://example.com')
+
+
+@pytest.mark.asyncio
+async def test_insecure_local_channels() -> None:
+    from edge_agent.src.network.http_client import HttpClient
+
+    client = HttpClient(Mock(), Mock())
+    response = await client.get('http://localhost:3000')
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_ipv6_literal_handling() -> None:
+    from edge_agent.src.network.http_client import HttpClient
+
+    async def mock_getaddrinfo(*args, **kwargs):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 443))]
+
+    with patch('socket.getaddrinfo', new=mock_getaddrinfo):
+        client = HttpClient(Mock(), Mock())
+        await client.get('http://[::1]:443')
+
+    assert client.session.get.assert_called_once_with('http://[::1]:443')
+
+
+def test_grpc_443_resolves_ipv4_and_uses_tls_sni(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(
+        agent_id="agent", agent_api_key="key",
+        nestjs_base_url="https://control.example",
+        grpc_fl_server="fl.bktraffic.online:443", grpc_tls=False,
+    )
+    client = grpc_client.GrpcClient(config)
+    requested_family: list[int] = []
+
+    def resolve(_host: str, _port: int, family: int, _socktype: int):
+        requested_family.append(family)
+        return [(family, socket.SOCK_STREAM, 6, "", ("203.0.113.10", 443))]
+
+    credentials = object()
+    secure_channel = Mock(return_value=object())
+    monkeypatch.delenv("GRPC_PREFER_IPV6", raising=False)
+    monkeypatch.setattr(grpc_client.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(grpc_client.grpc, "ssl_channel_credentials", lambda: credentials)
+    monkeypatch.setattr(grpc_client.grpc.aio, "secure_channel", secure_channel)
+
+    channel = client._create_channel()
+
+    assert channel is not None
+    assert requested_family == [socket.AF_INET]
+    args = secure_channel.call_args.args
+    kwargs = secure_channel.call_args.kwargs
+    assert args[0] == "203.0.113.10:443"
+    assert ("grpc.ssl_target_name_override", "fl.bktraffic.online") in kwargs["options"]
+
+
+def test_grpc_local_target_uses_ipv4_and_insecure_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(
+        agent_id="agent", agent_api_key="key",
+        nestjs_base_url="https://control.example",
+        grpc_fl_server="fl-server.internal:50051", grpc_tls=False,
+    )
+    client = grpc_client.GrpcClient(config)
+
+    monkeypatch.delenv("GRPC_PREFER_IPV6", raising=False)
+    monkeypatch.setattr(
+        grpc_client.socket,
+        "getaddrinfo",
+        lambda _host, _port, family, _socktype: [
+            (family, socket.SOCK_STREAM, 6, "", ("192.0.2.20", 50051))
+        ],
+    )
+    insecure_channel = Mock(return_value=object())
+    monkeypatch.setattr(grpc_client.grpc.aio, "insecure_channel", insecure_channel)
+
+    assert client._create_channel() is not None
+    assert insecure_channel.call_args.args[0] == "192.0.2.20:50051"
+
+
+def test_grpc_ipv6_literal_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(
+        agent_id="agent", agent_api_key="key",
+        nestjs_base_url="https://control.example",
+        grpc_fl_server="[2001:db8::10]:50051", grpc_tls=False,
+    )
+    client = grpc_client.GrpcClient(config)
+    resolve = Mock(side_effect=AssertionError("IPv6 literal must not be resolved"))
+    monkeypatch.setattr(grpc_client.socket, "getaddrinfo", resolve)
+
+    assert client._resolve_host("2001:db8::10", 50051) == "2001:db8::10"
+    resolve.assert_not_called()
