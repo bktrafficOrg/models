@@ -20,6 +20,16 @@ class TrafficFrame:
 
 class BaseDataProvider(ABC):
     @abstractmethod
+    async def load_training_checkpoint(self) -> tuple[datetime, str, str, bytes] | None:
+        """Read the last local bucket and the inference checkpoint it produced."""
+
+    @abstractmethod
+    async def save_training_checkpoint(
+        self, bucket: datetime, version: str, base_version: str, weights: bytes
+    ) -> None:
+        """Commit the inference checkpoint and local training watermark together."""
+
+    @abstractmethod
     async def ingest(self, payload: CameraPayload) -> float:
         """Record the camera observation and return its normalized speed."""
         raise NotImplementedError

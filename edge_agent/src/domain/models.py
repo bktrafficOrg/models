@@ -1,6 +1,7 @@
 """Settings, topology, and boundary DTOs for the Edge Agent."""
 
 import os
+import re
 from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
@@ -8,7 +9,9 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
+from apscheduler.triggers.cron import CronTrigger
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AnyHttpUrl,
     AwareDatetime,
@@ -26,6 +29,20 @@ from ..core.constants import MAX_METADATA_SYNC_SECONDS, MAX_SPEED_RATIO, SCHEMA_
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def validate_cron(value: str) -> str:
+    if not all(re.fullmatch(r"(?:\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?|[a-z]+(?:-[a-z]+)?", part, re.I)
+               for field in value.split() for part in field.split(",")):
+        raise ValueError("local_training_cron must be a five-field crontab expression")
+    CronTrigger.from_crontab(value)
+    return value
+
+
+LocalTrainingCron = Annotated[
+    str, StringConstraints(strict=True, strip_whitespace=True, max_length=128),
+    AfterValidator(validate_cron),
+]
 
 
 def utc_now() -> datetime:
@@ -80,7 +97,9 @@ class Config(BaseModel):
     _grpc_target_pinned: bool = PrivateAttr(default=False)
     grpc_tls: bool = False
     local_model_path: Path | None = None
-    local_training_epochs: Annotated[int, Field(ge=0)] = 0
+    local_training_epochs: Annotated[int, Field(ge=0)] = 5
+    local_training_cron: LocalTrainingCron = "0 3 * * *"
+    _local_training_epochs_pinned: bool = PrivateAttr(default=False)
     local_ingest_host: NonBlank = "127.0.0.1"
     local_ingest_port: Annotated[int, Field(ge=1, le=65535)] = 8080
     db_path: Path = Path("/app/data/local_traffic.db")
@@ -112,6 +131,11 @@ class Config(BaseModel):
             return self.grpc_fl_server
         return advertised or self.grpc_fl_server
 
+    def effective_local_training_epochs(self, remote: int | None) -> int:
+        if self._local_training_epochs_pinned or remote is None:
+            return self.local_training_epochs
+        return remote
+
     @classmethod
     def load(cls, path: Path) -> "Config":
         try:
@@ -138,6 +162,7 @@ class Config(BaseModel):
             raise ValueError(f"Missing required edge agent settings: {', '.join(missing)}")
 
         config = cls.model_validate(raw)
+        config._local_training_epochs_pinned = "LOCAL_TRAINING_EPOCHS" in os.environ
         config._grpc_target_pinned = bool(os.environ.get("GRPC_FL_SERVER", "").strip())
         if not config.db_path.is_absolute():
             config.db_path = path.resolve().parent.parent / config.db_path
@@ -171,6 +196,10 @@ class NodeMetadata(BaseModel):
 
 class MetadataResponse(BaseModel):
     fl_mode: Literal["PUBLIC", "PRIVATE"] = Field(default="PUBLIC", alias="flMode")
+    local_training_epochs: Annotated[int, Field(gt=0, strict=True)] | None = Field(
+        default=None, alias="localTrainingEpochs"
+    )
+    local_training_cron: LocalTrainingCron | None = Field(default=None, alias="localTrainingCron")
     nodes: list[NodeMetadata]
 
 
@@ -202,6 +231,10 @@ class PulledTopology(Topology):
     )
     fl_mode: Literal["PUBLIC", "PRIVATE"] = Field(alias="flMode")
     fl_servers: list[FlServerEndpoint] | None = None
+    local_training_epochs: Annotated[int, Field(gt=0, strict=True)] | None = Field(
+        default=None, alias="localTrainingEpochs"
+    )
+    local_training_cron: LocalTrainingCron | None = Field(default=None, alias="localTrainingCron")
 
     @model_validator(mode="after")
     def validate_schema(self) -> "PulledTopology":

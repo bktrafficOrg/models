@@ -8,11 +8,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from edge_agent.src.domain.models import Config, utc_now
 from edge_agent.src.main import application
 from edge_agent.src.network.grpc_client import GrpcClient
 from edge_agent.src.network.proto.fl_service_pb2 import StatusResponse
+from edge_agent.src.workers.training_job import TrainingJob
 
 
 @pytest.mark.asyncio
@@ -115,17 +117,23 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
     advertised = [first, second]
     version = 1
     attempts: list[str] = []
-    revalidated = asyncio.Event()
-    contacted_second = asyncio.Event()
-    empty_topology = asyncio.Event()
+    fallback_seen = asyncio.Event()
+    metadata_status = 200
+    remote_epochs = 7
+    remote_cron = "15 3 * * *"
+    scheduler = AsyncIOScheduler()
+    monkeypatch.setattr("edge_agent.src.main.AsyncIOScheduler", lambda **_: scheduler)
+    fallback_polls: list[tuple[int, int, list[str]]] = []
     real_client = httpx.AsyncClient
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path != "/api/agents/me/topology":
-            return httpx.Response(200, json={"flMode": "PUBLIC", "nodes": []})
+            return httpx.Response(metadata_status, json={
+                "flMode": "PUBLIC", "localTrainingEpochs": remote_epochs,
+                "localTrainingCron": remote_cron, "nodes": [],
+            })
         etag = f'"v{version}"'
         if request.headers.get("if-none-match") == etag:
-            revalidated.set()
             return httpx.Response(304, headers={"ETag": etag})
         return httpx.Response(200, headers={"ETag": etag}, json={
             "agentId": "agent", "schemaVersion": "v1", "flMode": "PUBLIC",
@@ -141,37 +149,59 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
         if client._target == first["grpc_addr"]:
             raise RuntimeError("simulated gRPC failure")
         assert client._target == second["grpc_addr"]
-        contacted_second.set()
-        return StatusResponse(training_active=True, deadline_unix=1)
+        return StatusResponse(state="IDLE", training_active=False)
 
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda: real_client(transport=httpx.MockTransport(respond))
     )
     monkeypatch.setattr(GrpcClient, "get_round_status", get_status)
 
-    class EmptyTopologyHandler(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            if record.getMessage() == "No eligible FL servers in topology, skipping FL sync":
-                empty_topology.set()
+    async def run_local(_job: TrainingJob) -> None:
+        fallback_polls.append((metadata_status, _job._local_epochs, attempts.copy()))
+        fallback_seen.set()
 
+    monkeypatch.setattr(TrainingJob, "_run_local", run_local)
     logger = logging.getLogger("edge_agent.src.main")
-    handler = EmptyTopologyHandler()
-    logger.addHandler(handler)
     cache = tmp_path / "topology_cache.json"
     app = application(config)
-    try:
-        with caplog.at_level(logging.DEBUG, logger=logger.name):
-            async with app.router.lifespan_context(app):
-                await asyncio.wait_for(contacted_second.wait(), timeout=5)
-                assert attempts[:2] == ["first:443", "second:443"]
-                assert "FL sync failed for server first at first:443" in caplog.text
-                assert "Contacting FL server second at second:443" in caplog.text
-                await asyncio.wait_for(revalidated.wait(), timeout=5)
-                assert json.loads(cache.read_bytes())["topology"]["fl_servers"] == advertised
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        async with app.router.lifespan_context(app):
+            for _ in range(100):
+                if len(attempts) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert not fallback_seen.is_set()
+            assert str(scheduler.get_job("local_training").trigger.fields[-2]) == "15"
+            scheduler.modify_job("local_training", next_run_time=utc_now())
+            await asyncio.wait_for(fallback_seen.wait(), timeout=5)
+            assert fallback_polls[0] == (200, 7, ["first:443", "second:443"])
+            assert "FL sync failed for server first at first:443" in caplog.text
+            assert "Contacting FL server second at second:443" in caplog.text
+            assert json.loads(cache.read_bytes())["topology"]["fl_servers"] == advertised
 
-                advertised = []
-                version = 2
-                await asyncio.wait_for(empty_topology.wait(), timeout=5)
-                assert json.loads(cache.read_bytes())["topology"]["fl_servers"] == []
-    finally:
-        logger.removeHandler(handler)
+            metadata_status = 503
+            await asyncio.sleep(1.1)
+            fallback_seen.clear()
+            scheduler.modify_job("local_training", next_run_time=utc_now())
+            await asyncio.wait_for(fallback_seen.wait(), timeout=5)
+            assert fallback_polls[-1] == (503, 7, ["first:443", "second:443"])
+
+            advertised = []
+            version = 2
+            for _ in range(100):
+                if json.loads(cache.read_bytes())["topology"]["fl_servers"] == []:
+                    break
+                await asyncio.sleep(0.05)
+            assert json.loads(cache.read_bytes())["topology"]["fl_servers"] == []
+            metadata_status = 200
+            remote_epochs = 9
+            remote_cron = "30 4 * * *"
+            for _ in range(100):
+                if str(scheduler.get_job("local_training").trigger.fields[-2]) == "30":
+                    break
+                await asyncio.sleep(0.02)
+            assert str(scheduler.get_job("local_training").trigger.fields[-2]) == "30"
+            fallback_seen.clear()
+            scheduler.modify_job("local_training", next_run_time=utc_now())
+            await asyncio.wait_for(fallback_seen.wait(), timeout=5)
+            assert fallback_polls[-1] == (200, 9, ["first:443", "second:443"])

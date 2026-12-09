@@ -1,6 +1,7 @@
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
@@ -108,6 +109,7 @@ def test_etag_and_config_commit_follow_the_round_boundary(
                 "schemaVersion": "v1",
                 "appliedConfigVersion": 1,
                 "roundStatus": "TRAINING",
+                "roundId": "1",
                 "validClientsCount": 1,
                 "modelVersion": "fl-r0000",
             }
@@ -116,12 +118,58 @@ def test_etag_and_config_commit_follow_the_round_boundary(
         "schemaVersion": "v1",
         "appliedConfigVersion": 2,
         "roundStatus": "IDLE",
-        "validClientsCount": 0,
+        "roundId": "1",
+        "validClientsCount": 2,
         "modelVersion": "fl-r0001",
     }
+    assert poller._heartbeat_events.get_nowait() == rounds.heartbeat()
+    assert rounds.last_round_state == "COMMITTED"
     assert rounds._scheduler.get_job("open-round") is None
     assert rounds.start_new_round() is None
     assert rounds.get_global_model("agent-a", 0).learning_rate == 0.02
+
+
+def test_cancelled_round_wakes_heartbeat_worker(
+    local: LocalConfig, rounds: RoundManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control_plane = ControlPlaneClient(local)
+    session = MagicMock(spec=requests.Session)
+    session.__enter__.return_value = session
+    initial_sent, closed_sent = Event(), Event()
+
+    def post(_url, *, json, **_kwargs):
+        if json["roundStatus"] == "TRAINING":
+            initial_sent.set()
+        elif json.get("roundId") == "1":
+            closed_sent.set()
+        return _response(204)
+
+    session.post.side_effect = post
+    monkeypatch.setattr(control_plane, "session", lambda: session)
+    rounds.offer_config(RemoteConfig.from_mapping(_snapshot(1, enabled=True)))
+    assert rounds.start_new_round() == 1
+    active = rounds._active_round
+    assert active is not None
+    checkpoint = rounds.get_global_model("agent-a", 1)
+    assert rounds.submit_local_update(LocalUpdateRequest(
+        round_id="1", agent_id="agent-a", num_samples=2, local_loss=1,
+        model_weights=checkpoint.model_weights, baseline_loss=0.5,
+    )).accepted
+
+    poller = ConfigManager(local, rounds, control_plane)
+    heartbeat_worker = poller._threads[1]
+    heartbeat_worker.start()
+    try:
+        assert initial_sent.wait(2)
+        rounds._on_deadline(active)
+        assert closed_sent.wait(2)
+        assert session.post.call_args.kwargs["json"] == rounds.heartbeat()
+        assert rounds.heartbeat()["validClientsCount"] == 1
+        assert rounds.last_round_state == "CANCELLED"
+        assert rounds.start_new_round() == 1
+        assert rounds.heartbeat()["validClientsCount"] == 0
+    finally:
+        poller.stop()
 
 
 @pytest.mark.parametrize("cached", [True, False])
@@ -241,3 +289,26 @@ def test_loads_environment_without_yaml(
     config = LocalConfig.from_env_and_optional_yaml()
     assert config.checkpoint_dir == Path("/app/models")
     assert config.fallback_config_path == Path("/app/models/cached.json")
+
+
+def test_local_training_settings_are_independent_of_round_settings() -> None:
+    snapshot = _snapshot(1, enabled=False)
+    snapshot.update(local_training_cron="15 4 * * mon-fri", local_training_epochs=7)
+    config = RemoteConfig.from_mapping(snapshot)
+    assert config.local_training_cron == "15 4 * * mon-fri"
+    assert config.local_training_epochs == 7
+    assert config.fedprox.local_epochs == 3
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("local_training_cron", "60 3 * * *"),
+    ("local_training_cron", "0 3 * jan/2 *"),
+    ("local_training_cron", None),
+    ("local_training_epochs", "5"),
+    ("local_training_epochs", 0),
+])
+def test_invalid_local_training_settings_are_rejected(field, value) -> None:
+    snapshot = _snapshot(1, enabled=False)
+    snapshot[field] = value
+    with pytest.raises(ValueError):
+        RemoteConfig.from_mapping(snapshot)

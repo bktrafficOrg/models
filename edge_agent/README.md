@@ -28,6 +28,17 @@ Các biến môi trường viết hoa ghi đè các trường YAML cùng tên. `
 
 Edge Agent gọi `GET /agents/:id/nodes` định kỳ để đọc chế độ FL và duy trì tín hiệu kết nối. Chu kỳ `metadata_sync_seconds` mặc định là 30 giây và được giới hạn ở 30 giây để duy trì tín hiệu kết nối trong Console. Control Plane mặc định báo mất kết nối sau 5 phút kể từ lần liên lạc hợp lệ gần nhất.
 
+## Biến môi trường huấn luyện cục bộ
+
+| Biến môi trường | Trường YAML | Mặc định | Mô tả |
+| --- | --- | --- | --- |
+| `LOCAL_TRAINING_EPOCHS` | `local_training_epochs` | `5` | Số epoch mỗi lượt huấn luyện theo lịch của agent. Biến môi trường ghi đè giá trị từ Control Plane và YAML. Đặt `0` để tắt huấn luyện cục bộ. |
+| `LOCAL_TRAINING_CRON` | `local_training_cron` | `0 3 * * *` | Cron 5 trường cho huấn luyện trên thiết bị. Mặc định chạy lúc 03:00 mỗi ngày theo `TIMEZONE`. Mỗi lượt chỉ huấn luyện khi có ít nhất 96 bucket 15 phút mới chứa quan sát thực kể từ lần huấn luyện cục bộ thành công gần nhất. |
+
+Cron và số epoch có thể được cấu hình cạnh nhau trong **Advanced Configuration** của FL Server. Với cron, agent ưu tiên giá trị đồng bộ từ Control Plane, sau đó đến biến môi trường, YAML và giá trị mặc định. Agent tự đổi lịch khi nhận cấu hình mới.
+
+Tham khảo [`.env.example`](.env.example) cho Docker Compose hoặc [`config/settings.example.yaml`](config/settings.example.yaml) cho tệp cấu hình YAML.
+
 ## Camera API
 
 `GET http://127.0.0.1:8080/health` trả trạng thái tiến trình. Camera gửi timestamp ISO 8601 có múi giờ và tốc độ km/h:
@@ -62,4 +73,4 @@ docker compose -f edge_agent/compose.yaml config --quiet
 
 Control plane trả `flMode` cùng metadata node. Edge kiểm tra chế độ trước mỗi lượt FL. `PUBLIC` đồng bộ mô hình khi server cho phép. `PRIVATE` tiếp tục nhận dữ liệu, tạo bucket và chạy dự báo ngay trên thiết bị. Có thể đọc dự báo mới nhất qua `GET /internal/predictions` trên địa chỉ loopback. Agent vẫn đọc metadata từ NestJS để chuẩn hóa tốc độ.
 
-Để dự báo khi chưa từng tải mô hình, đặt `local_model_path` trỏ đến PyTorch state dict tương thích hoặc đặt `local_training_epochs` lớn hơn 0 để học từ các bucket đã có. Mặc định huấn luyện cục bộ tắt. Các mẫu huấn luyện cần 10 bucket liên tiếp có dữ liệu phù hợp.
+Edge Agent chạy huấn luyện cục bộ theo cron độc lập với gRPC ở cả hai chế độ `PUBLIC` và `PRIVATE`. SQLite giữ checkpoint và mốc huấn luyện qua các lần khởi động. Agent chỉ thay mô hình cục bộ khi nhận được bản global mới hơn bản gốc. Có thể dùng `local_model_path` để nạp PyTorch state dict ban đầu trước khi có checkpoint.

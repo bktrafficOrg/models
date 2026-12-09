@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from math import fsum
@@ -33,6 +34,7 @@ class Heartbeat(TypedDict):
     schemaVersion: str
     appliedConfigVersion: int
     roundStatus: Literal["IDLE", "TRAINING"]
+    roundId: str | None
     validClientsCount: int
     modelVersion: str
 
@@ -59,6 +61,10 @@ class RoundManager:
         self._pending_config: RemoteConfig | None = None
         self._registry = registry if registry is not None else ModelRegistry()
         self._state = RoundState.IDLE
+        self.last_round_id: int | None = None
+        self.last_valid_count = 0
+        self.last_round_state: RoundState | None = None
+        self._on_round_closed: Callable[[Heartbeat], None] | None = None
         self._active_round: _ActiveRound | None = None
         self._scheduler: BackgroundScheduler | None = None
         self._schedule_token: object | None = None
@@ -83,15 +89,24 @@ class RoundManager:
                     config.version,
                 )
 
+    def set_round_closed_listener(self, listener: Callable[[Heartbeat], None]) -> None:
+        """Register a listener that queues a heartbeat without blocking round processing."""
+        with self._lock:
+            self._on_round_closed = listener
+
     def heartbeat(self) -> Heartbeat:
         """Read all heartbeat fields from the same point in the round lifecycle."""
         with self._lock:
             config = self._current_config
             active = self._active_round
+            round_id = active.round_id if active is not None else self.last_round_id
             return Heartbeat(
                 appliedConfigVersion=config.version if config is not None else 0,
                 roundStatus="TRAINING" if active is not None else "IDLE",
-                validClientsCount=len(active.valid_updates) if active is not None else 0,
+                roundId=str(round_id) if round_id is not None else None,
+                validClientsCount=(
+                    len(active.valid_updates) if active is not None else self.last_valid_count
+                ),
                 modelVersion=self._model_version,
                 schemaVersion=SCHEMA_VERSION,
             )
@@ -410,6 +425,11 @@ class RoundManager:
     def _reset_round(self) -> None:
         active = self._active_round
         if active is not None:
+            self.last_round_id = active.round_id
+            self.last_valid_count = len(active.valid_updates)
+            self.last_round_state = (
+                RoundState.COMMITTED if self._state is RoundState.COMMITTED else RoundState.CANCELLED
+            )
             if active.timer is not None:
                 active.timer.cancel()
                 active.timer = None
@@ -420,3 +440,5 @@ class RoundManager:
         if not self._closed and self._pending_config is not None:
             self._apply_config(self._pending_config)
             self._pending_config = None
+        if active is not None and self._on_round_closed is not None:
+            self._on_round_closed(self.heartbeat())

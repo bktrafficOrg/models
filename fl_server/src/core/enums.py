@@ -10,6 +10,7 @@ class RoundState(str, Enum):
     COLLECTING = "COLLECTING"
     AGGREGATING = "AGGREGATING"
     COMMITTED = "COMMITTED"
+    CANCELLED = "CANCELLED"
 
 
 class QualityGateMode(str, Enum):

@@ -145,10 +145,12 @@ async def test_camera_api_requires_metadata_and_clamps_ratio(tmp_path: Path) -> 
 def test_configuration_environment_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     current = Path(__file__).resolve().parents[1] / "config/settings.yaml"
     monkeypatch.setenv("LOCAL_INGEST_PORT", "8092")
+    monkeypatch.setenv("LOCAL_TRAINING_EPOCHS", "8")
     monkeypatch.setenv("DB_PATH", str(tmp_path / "edge.db"))
     monkeypatch.setenv("AGENT_API_KEY", "test-only")
     config = Config.load(current)
     assert config.local_ingest_port == 8092
+    assert config.local_training_epochs == config.effective_local_training_epochs(7) == 8
     assert config.db_path == tmp_path / "edge.db"
     assert config.agent_api_key.get_secret_value() == "test-only"
 
@@ -168,11 +170,31 @@ def test_configuration_boots_without_yaml(tmp_path: Path, monkeypatch: pytest.Mo
     assert config.db_path == Path("/app/data/local_traffic.db")
     assert config.training_poll_seconds == config.metadata_sync_seconds == 30
     assert config.topology_poll_interval_sec == 300
+    assert config.local_training_cron == "0 3 * * *"
+    assert config.effective_local_training_epochs(None) == 5
+    assert config.effective_local_training_epochs(7) == 7
     assert config.grpc_target(None) == ""
     assert config.grpc_target("dynamic:50051") == "dynamic:50051"
 
     monkeypatch.setenv("NESTJS_BASE_URL", "https://primary.example")
     monkeypatch.setenv("GRPC_FL_SERVER", "pinned:50051")
+    monkeypatch.setenv("LOCAL_TRAINING_CRON", "15 4 * * mon-fri")
     config = Config.load(missing)
     assert str(config.nestjs_base_url) == "https://primary.example/"
     assert config.grpc_target("dynamic:50051") == "pinned:50051"
+    assert config.local_training_cron == "15 4 * * mon-fri"
+
+
+@pytest.mark.asyncio
+async def test_training_checkpoint_and_watermark_survive_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "traffic.db"
+    zone = ZoneInfo("UTC")
+    checkpoint = (datetime(2026, 1, 1, tzinfo=zone), "local", "fl-r1", b"weights")
+    async with SQLiteProvider(path, zone=zone) as provider:
+        assert await provider.load_training_checkpoint() is None
+        await provider.save_training_checkpoint(*checkpoint)
+    async with SQLiteProvider(path, zone=zone) as provider:
+        assert await provider.load_training_checkpoint() == checkpoint
+        replacement = (checkpoint[0], "fl-r2", "fl-r2", b"global weights")
+        await provider.save_training_checkpoint(*replacement)
+        assert await provider.load_training_checkpoint() == replacement

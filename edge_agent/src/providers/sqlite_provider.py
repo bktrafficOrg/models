@@ -18,6 +18,13 @@ from ..domain.models import CameraPayload, NodeMetadata, Topology, utc_now
 from .preprocessor import clock_features, floor_bucket, impute_ratio
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS local_training_checkpoint (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    bucket_time TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    base_version TEXT NOT NULL,
+    weights BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS node_meta (
     node_idx INTEGER PRIMARY KEY,
     node_id TEXT UNIQUE NOT NULL,
@@ -330,6 +337,28 @@ class SQLiteProvider(BaseDataProvider):
                 tuple(row["current_version"] for row in group),
             ))
         return frames
+
+    async def load_training_checkpoint(self) -> tuple[datetime, str, str, bytes] | None:
+        async with self._lock:
+            rows = await self._rows(
+                self._db,
+                "SELECT bucket_time, model_version, base_version, weights FROM local_training_checkpoint",
+            )
+        if not rows:
+            return None
+        bucket, version, base_version, weights = rows[0]
+        return datetime.fromisoformat(bucket), version, base_version, weights
+
+    async def save_training_checkpoint(
+        self, bucket: datetime, version: str, base_version: str, weights: bytes
+    ) -> None:
+        async with self._transaction() as db:
+            await db.execute("""
+                INSERT INTO local_training_checkpoint VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET bucket_time=excluded.bucket_time,
+                    model_version=excluded.model_version, base_version=excluded.base_version,
+                    weights=excluded.weights
+            """, (_utc_text(bucket), version, base_version, weights))
 
     async def has_submission(
         self, round_id: int, deadline_ms: int, *, server_id: str = ""

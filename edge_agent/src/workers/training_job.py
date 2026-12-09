@@ -1,6 +1,7 @@
-"""Poll FL rounds and train the downloaded checkpoint on local observations."""
+"""Train on local observations and participate in federated rounds."""
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from math import isfinite
@@ -23,6 +24,8 @@ from ..network.proto.fl_service_pb2 import StatusResponse
 from ..providers.preprocessor import TrainingWindows, training_windows
 
 _LOGGER = logging.getLogger(__name__)
+_GLOBAL_VERSION = re.compile(r"fl-r([0-9]+)")
+_MIN_LOCAL_BUCKETS = 96
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,12 @@ def _deadline(status: StatusResponse) -> int:
 
 def _expired(deadline_ms: int) -> bool:
     return bool(deadline_ms and utc_now().timestamp() * 1_000 >= deadline_ms)
+
+
+def _newer_global_version(candidate: str, base: str) -> bool:
+    current = _GLOBAL_VERSION.fullmatch(candidate)
+    previous = _GLOBAL_VERSION.fullmatch(base)
+    return current is not None and (previous is None or int(current[1]) > int(previous[1]))
 
 
 def _checkpoint(model: GlobalModel) -> LightweightTrafficLSTM:
@@ -112,29 +121,53 @@ class TrainingJob:
         self._local_model_path = config.local_model_path
         self._last_local_bucket = None
         self._standby_notice: str | None = None
+        self._global_sync_invalidated = False
 
     def set_topology(self, topology: Topology) -> None:
         self._edge_index = torch.tensor(topology.edge_index, dtype=torch.long)
-        self._last_local_bucket = None
+
+    def set_local_training_epochs(self, epochs: int) -> None:
+        self._local_epochs = epochs
+
+    def invalidate_global_sync(self) -> None:
+        """Refresh from the next primary without losing the current model's lineage."""
+        self._global_sync_invalidated = True
 
     def _standby(self, notice: str) -> None:
         if notice != self._standby_notice:
             _LOGGER.info("%s", notice)
             self._standby_notice = notice
 
-    async def _run_local(self) -> None:
-        if self._state.model is None and self._local_model_path is not None:
+    async def load_local_checkpoint(self) -> None:
+        saved = await self._provider.load_training_checkpoint()
+        if saved is not None:
+            bucket, version, base_version, weights = saved
+            self._last_local_bucket = bucket
+        elif self._local_model_path is not None:
             weights = await run_cpu(self._local_model_path.read_bytes)
-            await self._install(GlobalModel(
-                weights=weights, model_version="local-checkpoint", proximal_mu=0.0,
-                learning_rate=0.001, local_epochs=1, batch_size=16,
-            ), local=True)
-        if not self._local_epochs:
+            version, base_version = "local-checkpoint", ""
+        else:
+            return
+        self._state.model = await run_cpu(
+            lambda: LightweightTrafficLSTM.from_weights(deserialize_weights(weights)).eval()
+        )
+        self._state.model_version = version
+        self._state.global_model_version = base_version
+
+    async def _run_local(self) -> None:
+        epochs = self._local_epochs
+        if not epochs:
             return
 
         now = utc_now()
+        edge_index = self._edge_index
         frames = await self._provider.load_frames(now - self._retention, now)
-        if not frames or frames[-1].bucket_time == self._last_local_bucket:
+        new_buckets = {
+            frame.bucket_time for frame in frames
+            if (self._last_local_bucket is None or frame.bucket_time > self._last_local_bucket)
+            and frame.observed.any().item()
+        }
+        if len(new_buckets) < _MIN_LOCAL_BUCKETS:
             return
         windows = await run_cpu(lambda: training_windows(frames))
         if windows is None:
@@ -145,18 +178,22 @@ class TrainingJob:
             model = current if isinstance(current, LightweightTrafficLSTM) else LightweightTrafficLSTM()
             checkpoint = GlobalModel(
                 weights=serialize_weights(model.state_dict()), model_version="local", proximal_mu=0.0,
-                learning_rate=0.001, local_epochs=self._local_epochs, batch_size=16,
+                learning_rate=0.001, local_epochs=epochs, batch_size=16,
             )
-            return _train(checkpoint, windows, self._edge_index, 0, cancelled)
+            return _train(checkpoint, windows, edge_index, 0, cancelled)
 
         cancelled = Event()
         async with self._state.model_lock:
             result = await run_cpu(train_local, on_cancel=cancelled.set)
-            if result is not None:
-                self._state.model, _, evaluation = result
+            if result is not None and edge_index is self._edge_index:
+                model, weights, evaluation = result
+                bucket = max(new_buckets)
+                await self._provider.save_training_checkpoint(
+                    bucket, "local", self._state.global_model_version, weights
+                )
+                self._state.model = model
                 self._state.model_version = "local"
-                self._state.global_model_version = ""
-                self._last_local_bucket = frames[-1].bucket_time
+                self._last_local_bucket = bucket
                 _LOGGER.info(
                     "Local training completed (loss=%.4f, baseline=%.4f)",
                     evaluation.train_loss, evaluation.baseline_loss,
@@ -165,55 +202,63 @@ class TrainingJob:
     async def run_once(self) -> None:
         if self._state.fl_mode == "PRIVATE":
             self._standby("Running in PRIVATE mode — skipping FL server sync")
-            await self._run_local()
             return
         if self._state.fl_mode != "PUBLIC":
             return
         try:
             await self.run_federated()
         except grpc.RpcError as exc:
-            if exc.code() == grpc.StatusCode.FAILED_PRECONDITION:
-                _LOGGER.error("Skipping FL participation: %s", exc.details())
-                return
-            if exc.code() not in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAVAILABLE):
-                raise
             reason = " ".join((exc.details() or exc.code().name).split())
             self._standby(f"FL standby: {reason}")
-            await self._run_local()
         else:
             self._standby_notice = None
 
-    async def run_federated(self, *, server_id: str = "", publish_model: bool = True) -> None:
+    def _can_install_global(self, version: str) -> bool:
+        base = self._state.global_model_version
+        if self._state.model_version == "local":
+            return _newer_global_version(version, base)
+        return self._global_sync_invalidated or version != base or self._state.model is None
+
+    async def run_federated(self, *, server_id: str = "", publish_model: bool = True) -> bool:
+        """Return whether this poll completed a federated training pass."""
         if self._state.fl_mode != "PUBLIC":
-            return
-        version = self._state.global_model_version if publish_model else ""
+            return False
+        version = (
+            self._state.global_model_version
+            if publish_model and not self._global_sync_invalidated else ""
+        )
         status = await self._grpc.get_round_status(version)
         if self._state.fl_mode != "PUBLIC":
-            return
+            return False
         if not status.training_active:
-            if publish_model and (status.target_model_version != version or self._state.model is None):
+            if publish_model and status.state == "IDLE" and self._can_install_global(
+                status.target_model_version
+            ):
                 await self._install(await self._grpc.download())
-            return
+            return False
 
         round_id = int(status.round_id)
         deadline_ms = _deadline(status)
         if _expired(deadline_ms) or await self._provider.has_submission(
             round_id, deadline_ms, server_id=server_id
         ):
-            return
+            return False
         now = utc_now()
         frames = await self._provider.load_frames(now - self._retention, now)
         windows = await run_cpu(lambda: training_windows(frames))
         if self._state.fl_mode != "PUBLIC":
-            return
+            return False
         if windows is None:
             if publish_model and self._state.model is None:
                 await self._install(await self._grpc.download(round_id))
-            return
+            return False
 
         checkpoint = await self._grpc.download(round_id)
         if self._state.fl_mode != "PUBLIC":
-            return
+            return False
+        keep_local_prediction = publish_model and self._state.model_version == "local"
+        if keep_local_prediction:
+            await self._install(checkpoint)
         cancelled = Event()
         async with self._state.model_lock:
             trained = await run_cpu(
@@ -221,22 +266,23 @@ class TrainingJob:
                 on_cancel=cancelled.set,
             )
             if trained is None or self._state.fl_mode != "PUBLIC":
-                return
+                return False
             model, payload, evaluation = trained
             trained_at = utc_now()
             version = f"{status.target_model_version}-local"
-            if publish_model:
+            if publish_model and not keep_local_prediction and self._state.model_version != "local":
                 self._state.model = model
                 self._state.model_version = version
                 self._state.global_model_version = checkpoint.model_version
+                self._global_sync_invalidated = False
 
         if self._state.fl_mode != "PUBLIC":
-            return
+            return True
         latest = await self._grpc.get_round_status(checkpoint.model_version)
         if self._state.fl_mode != "PUBLIC":
-            return
+            return True
         if not latest.training_active or latest.round_id != status.round_id or _deadline(latest) != deadline_ms:
-            return
+            return True
         response = await self._grpc.upload(
             round_id, payload, windows.num_samples, evaluation.train_loss, evaluation.baseline_loss
         )
@@ -260,12 +306,21 @@ class TrainingJob:
                 _LOGGER.warning("Could not report training metrics for round %d: %s", round_id, exc)
         await self._provider.clean_old_records(utc_now())
         _LOGGER.info("Round %d upload accepted=%s (%s)", round_id, response.accepted, response.message)
+        return True
 
-    async def _install(self, checkpoint: GlobalModel, *, local: bool = False) -> None:
+    async def _install(self, checkpoint: GlobalModel) -> None:
         async with self._state.model_lock:
-            model = await run_cpu(lambda: _checkpoint(checkpoint))
-            if not local and self._state.fl_mode != "PUBLIC":
+            if not self._can_install_global(checkpoint.model_version):
                 return
+            model = await run_cpu(lambda: _checkpoint(checkpoint))
+            if self._state.fl_mode != "PUBLIC":
+                return
+            if self._last_local_bucket is not None:
+                await self._provider.save_training_checkpoint(
+                    self._last_local_bucket, checkpoint.model_version,
+                    checkpoint.model_version, checkpoint.weights,
+                )
             self._state.model = model
             self._state.model_version = checkpoint.model_version
-            self._state.global_model_version = "" if local else checkpoint.model_version
+            self._state.global_model_version = checkpoint.model_version
+            self._global_sync_invalidated = False

@@ -1,0 +1,10 @@
+# Copy to settings.yaml and fill in the credentials, or supply them via the environment.
+agent_id: ""
+agent_api_key: ""
+nestjs_base_url: ""
+timezone: "Asia/Ho_Chi_Minh"
+
+local_training_epochs: 5
+# Fallback on-device schedule at 03:00 daily in the agent's time zone.
+# Training requires at least 96 new observed 15-minute buckets.
+local_training_cron: "0 3 * * *"

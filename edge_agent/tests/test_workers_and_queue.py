@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -170,7 +170,7 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
             BUCKET_TIME + index * BUCKET, torch.full((1, 3), 0.5),
             torch.tensor([True]), torch.tensor([True]), (1,),
         )
-        for index in range(10)
+        for index in range(96)
     ]
     state = RuntimeState()
     state.fl_mode = "PRIVATE"
@@ -178,63 +178,111 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
         provider, state, Topology(nodes={0: "one"}, edge_index=([], [])), transport, config,
         http=AsyncMock(),
     )
-    await job.run_once()
+    frames = provider.load_frames.return_value
+    provider.load_frames.return_value = frames[:-1]
+    await job._run_local()
+    assert state.model is None
+
+    provider.load_frames.return_value = frames
+    await job._run_local()
     assert state.model is not None
+    trained_model = state.model
+    await job._run_local()
+    assert state.model is trained_model
     assert state.model_version == "local"
     assert state.global_model_version == ""
     assert transport.mock_calls == []
 
-
-@pytest.mark.asyncio
-async def test_ipv4_resolution() -> None:
-    from edge_agent.src.network.http_client import HttpClient
-
-    async def mock_getaddrinfo(*args, **kwargs):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))]
-
-    with patch('socket.getaddrinfo', new=mock_getaddrinfo):
-        client = HttpClient(Mock(), Mock())
-        await client.get('http://example.com')
-
-    assert client.session.get.assert_called_once_with('http://example.com')
-
-
-@pytest.mark.asyncio
-async def test_port_443_tls_sni() -> None:
-    from edge_agent.src.network.http_client import HttpClient
-
-    async def mock_connect(*args, **kwargs):
-        return Mock()
-
-    with patch('ssl.SSLError', new=mock_connect):
-        client = HttpClient(Mock(), Mock())
-        await client.get('https://example.com')
-
-    assert client.session.get.assert_called_once_with('https://example.com')
+    provider.load_training_checkpoint.return_value = (
+        provider.save_training_checkpoint.await_args.args
+    )
+    restarted = RuntimeState()
+    restarted_job = TrainingJob(
+        provider, restarted, Topology(nodes={0: "one"}, edge_index=([], [])), transport, config,
+        http=AsyncMock(),
+    )
+    await restarted_job.load_local_checkpoint()
+    assert restarted.model_version == "local"
+    assert restarted.model is not None
+    await restarted_job._run_local()
+    provider.save_training_checkpoint.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_insecure_local_channels() -> None:
-    from edge_agent.src.network.http_client import HttpClient
+async def test_idle_public_poll_preserves_local_model_until_new_global_checkpoint() -> None:
+    from edge_agent.src.domain.models import GlobalModel
+    from edge_agent.src.models.architecture import LightweightTrafficLSTM
+    from edge_agent.src.network.grpc_client import serialize_weights
+    from edge_agent.src.network.proto.fl_service_pb2 import StatusResponse
+    from edge_agent.src.workers.training_job import TrainingJob
 
-    client = HttpClient(Mock(), Mock())
-    response = await client.get('http://localhost:3000')
+    config = Config.load(Path(__file__).resolve().parents[1] / "config/settings.yaml")
+    provider, transport = AsyncMock(), AsyncMock()
+    provider.load_frames.return_value = [
+        TrafficFrame(
+            BUCKET_TIME + index * BUCKET, torch.full((1, 3), 0.5),
+            torch.tensor([True]), torch.tensor([True]), (1,),
+        )
+        for index in range(96)
+    ]
+    state = RuntimeState()
+    state.fl_mode = "PUBLIC"
+    state.model = LightweightTrafficLSTM()
+    state.model_version = state.global_model_version = "fl-r9999"
+    job = TrainingJob(
+        provider, state, Topology(nodes={0: "one"}, edge_index=([], [])), transport, config,
+        http=AsyncMock(),
+    )
 
-    assert response.status_code == 200
+    transport.get_round_status.return_value = StatusResponse(
+        state="IDLE", target_model_version="fl-r9999",
+    )
+    await job._run_local()
+    await job.run_once()
+    local_model = state.model
+    assert state.model_version == "local"
+    assert state.global_model_version == "fl-r9999"
+
+    for version in ("fl-r9999", "fl-r9998"):
+        transport.get_round_status.return_value.target_model_version = version
+        await job.run_once()
+        assert state.model is local_model
+    transport.download.assert_not_awaited()
+
+    transport.get_round_status.return_value.target_model_version = "fl-r10000"
+    transport.download.return_value = GlobalModel(
+        weights=serialize_weights(local_model.state_dict()), model_version="fl-r10000",
+        proximal_mu=0.01, learning_rate=0.01, local_epochs=1, batch_size=16,
+    )
+    await job.run_once()
+    transport.download.assert_awaited_once()
+    assert state.model is not local_model
+    assert state.model_version == state.global_model_version == "fl-r10000"
 
 
 @pytest.mark.asyncio
-async def test_ipv6_literal_handling() -> None:
-    from edge_agent.src.network.http_client import HttpClient
+@pytest.mark.parametrize("base_url", [
+    "http://127.0.0.1",
+    "https://example.com:443",
+    "http://localhost:3000",
+    "http://[::1]:443",
+])
+async def test_http_metadata_uses_configured_endpoint(base_url: str) -> None:
+    config = Config(agent_id="edge/one", agent_api_key="test-key", nestjs_base_url=base_url)
 
-    async def mock_getaddrinfo(*args, **kwargs):
-        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 443))]
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url == httpx.URL(base_url + "/agents/edge%2Fone/nodes")
+        assert request.url.raw_path == b"/agents/edge%2Fone/nodes"
+        assert request.headers["x-api-key"] == "test-key"
+        return httpx.Response(200, json={"flMode": "PRIVATE", "localTrainingEpochs": 7, "nodes": []})
 
-    with patch('socket.getaddrinfo', new=mock_getaddrinfo):
-        client = HttpClient(Mock(), Mock())
-        await client.get('http://[::1]:443')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
+        metadata = await HttpClient(config, session).get_metadata()
 
-    assert client.session.get.assert_called_once_with('http://[::1]:443')
+    assert metadata.fl_mode == "PRIVATE"
+    assert metadata.local_training_epochs == 7
+    assert metadata.nodes == []
 
 
 def test_grpc_443_resolves_ipv4_and_uses_tls_sni(monkeypatch: pytest.MonkeyPatch) -> None:

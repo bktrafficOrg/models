@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ from ..network.control_plane import REQUEST_TIMEOUT, ControlPlaneClient
 from ..storage.atomic_file import atomic_write
 
 if TYPE_CHECKING:
-    from .round_manager import RoundManager
+    from .round_manager import Heartbeat, RoundManager
 
 _LOGGER = logging.getLogger(__name__)
 _IDLE_POLL_SECONDS = 30
@@ -33,6 +34,8 @@ class ConfigManager:
         self._control_plane = control_plane
         self._etag: str | None = None
         self._stop = Event()
+        self._heartbeat_events: Queue[Heartbeat | None] = Queue()
+        rounds.set_round_closed_listener(self._heartbeat_events.put_nowait)
         self._threads = (
             Thread(target=self._poll, name="fl-config"),
             Thread(target=self._heartbeat, name="fl-heartbeat"),
@@ -44,6 +47,7 @@ class ConfigManager:
 
     def stop(self) -> None:
         self._stop.set()
+        self._heartbeat_events.put_nowait(None)
         for thread in self._threads:
             if thread.ident is not None:
                 thread.join()
@@ -137,19 +141,30 @@ class ConfigManager:
 
     def _heartbeat(self) -> None:
         with self._control_plane.session() as session:
-            while not self._stop.is_set():
+            payload = self._rounds.heartbeat()
+            while payload is not None:
                 started_at = monotonic()
                 try:
-                    self._send_heartbeat(session)
+                    self._send_heartbeat(session, payload)
                 except (requests.RequestException, ValueError) as exc:
                     _LOGGER.warning("Heartbeat failed (%s)", exc)
-                self._stop.wait(max(0, started_at + _HEARTBEAT_SECONDS - monotonic()))
+                try:
+                    payload = self._heartbeat_events.get(
+                        timeout=max(0, started_at + _HEARTBEAT_SECONDS - monotonic())
+                    )
+                except Empty:
+                    payload = self._rounds.heartbeat()
 
-    def _send_heartbeat(self, session: requests.Session) -> None:
-        payload = self._rounds.heartbeat()
+    def _send_heartbeat(
+        self, session: requests.Session, payload: Heartbeat | None = None
+    ) -> None:
+        if payload is None:
+            payload = self._rounds.heartbeat()
+        # The control plane accepts an omitted roundId before the first round.
+        body = {key: value for key, value in payload.items() if value is not None}
         response = session.post(
             self._control_plane.url("heartbeat"),
-            json=payload,
+            json=body,
             timeout=REQUEST_TIMEOUT,
             allow_redirects=False,
         )

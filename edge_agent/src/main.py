@@ -124,17 +124,46 @@ def application(config: Config) -> FastAPI:
             grpc_client = GrpcClient(config)
             try:
                 sync_lock = asyncio.Lock()
+                scheduler = AsyncIOScheduler(timezone=zone)
+                local_cron = None
+
+                def apply_training_config(epochs: int | None, cron: str | None) -> None:
+                    nonlocal local_cron
+                    training.set_local_training_epochs(config.effective_local_training_epochs(epochs))
+                    expression = cron or config.local_training_cron
+                    if expression == local_cron:
+                        return
+                    schedule = CronTrigger.from_crontab(expression, timezone=zone)
+                    if local_cron is None:
+                        scheduler.add_job(
+                            training._run_local, schedule, id="local_training",
+                            coalesce=True, max_instances=1,
+                        )
+                    else:
+                        scheduler.reschedule_job("local_training", trigger=schedule)
+                    local_cron = expression
 
                 async def refresh_metadata() -> None:
                     async with sync_lock:
                         metadata = await http.get_metadata()
                         state.fl_mode = metadata.fl_mode
+                        remote_epochs = metadata.local_training_epochs
+                        if remote_epochs is None:
+                            remote_epochs = current.topology.local_training_epochs
+                        apply_training_config(
+                            remote_epochs, metadata.local_training_cron or current.topology.local_training_cron
+                        )
 
                 aggregator = AggregatorJob(provider, state)
                 inference = InferenceJob(
                     provider, state, topology, http, config.confidence, refresh_metadata
                 )
                 training = TrainingJob(provider, state, topology, grpc_client, config, http=http)
+                apply_training_config(topology.local_training_epochs, topology.local_training_cron)
+                try:
+                    await training.load_local_checkpoint()
+                except (OSError, ValueError, RuntimeError):
+                    _LOGGER.exception("Could not load the local inference checkpoint")
 
                 async def poll_topology() -> None:
                     nonlocal current
@@ -149,32 +178,30 @@ def application(config: Config) -> FastAPI:
                             inference.set_topology(graph)
                             training.set_topology(graph)
                             state.latest_predictions = []
-                        old_primary = (previous.fl_servers or [None])[0]
-                        new_primary = (graph.fl_servers or [None])[0]
-                        if old_primary != new_primary:
-                            state.global_model_version = ""
+                        if (previous.fl_servers or [None])[0] != (graph.fl_servers or [None])[0]:
+                            training.invalidate_global_sync()
                         await run_cpu(lambda: _write_topology_cache(cache_path, latest))
                         current = latest
+                        apply_training_config(graph.local_training_epochs, graph.local_training_cron)
                         if graph.fl_servers is not None and graph.fl_servers != previous.fl_servers:
                             _LOGGER.info(
                                 "Topology updated with %d eligible FL servers", len(graph.fl_servers)
                             )
 
                 async def poll_training() -> None:
-                    try:
-                        await refresh_metadata()
-                    except httpx.HTTPError as exc:
-                        _LOGGER.warning("FL policy refresh failed: %s", type(exc).__name__)
-                        if state.fl_mode != "PRIVATE":
-                            return
                     async with state.topology_lock:
-                        if state.fl_mode == "PRIVATE":
-                            await training.run_once()
+                        try:
+                            await refresh_metadata()
+                        except (httpx.HTTPError, ValueError) as exc:
+                            _LOGGER.warning("FL policy refresh failed: %s", type(exc).__name__)
                             return
+                        if state.fl_mode == "PRIVATE":
+                            return
+
                         graph = current.topology
                         if not graph.fl_servers:
-                            await grpc_client.set_server_address(None, use_config=False)
                             _LOGGER.debug("No eligible FL servers in topology, skipping FL sync")
+                            await grpc_client.set_server_address(None, use_config=False)
                             return
                         for index, server in enumerate(graph.fl_servers):
                             try:
@@ -194,9 +221,7 @@ def application(config: Config) -> FastAPI:
 
                 async def notify_aggregator() -> None:
                     trigger.set()
-                    await poll_training()
 
-                scheduler = AsyncIOScheduler(timezone=zone)
                 scheduler.add_job(
                     notify_aggregator, CronTrigger(minute="1,16,31,46", second=0, timezone=zone),
                     coalesce=True, max_instances=1,
