@@ -167,6 +167,7 @@ def test_configuration_boots_without_yaml(tmp_path: Path, monkeypatch: pytest.Mo
     assert str(config.nestjs_base_url) == "https://control.example/"
     assert config.db_path == Path("/app/data/local_traffic.db")
     assert config.training_poll_seconds == config.metadata_sync_seconds == 30
+    assert config.topology_poll_interval_sec == 300
     assert config.grpc_target(None) == ""
     assert config.grpc_target("dynamic:50051") == "dynamic:50051"
 

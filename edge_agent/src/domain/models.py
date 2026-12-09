@@ -87,7 +87,7 @@ class Config(BaseModel):
     timezone: str = "Asia/Ho_Chi_Minh"
     metadata_sync_seconds: PositiveInt = MAX_METADATA_SYNC_SECONDS
     training_poll_seconds: PositiveInt = 30
-    topology_poll_interval_sec: PositiveInt = 900
+    topology_poll_interval_sec: PositiveInt = 300
     raw_retention_days: PositiveInt = 3
     aggregate_retention_days: PositiveInt = 14
     request_timeout_seconds: PositiveInt = 10
