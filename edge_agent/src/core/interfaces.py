@@ -6,7 +6,7 @@ from datetime import datetime
 
 from torch import Tensor
 
-from ..domain.models import CameraPayload, NodeMetadata
+from ..domain.models import CameraPayload, NodeMetadata, ObservationRecord
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,7 @@ class BaseDataProvider(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def aggregate_bucket(self, bucket_time: datetime) -> None:
+    async def aggregate_bucket(self, bucket_time: datetime) -> list[ObservationRecord]:
         raise NotImplementedError
 
     @abstractmethod

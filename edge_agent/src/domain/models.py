@@ -273,6 +273,13 @@ class GlobalModel(BaseModel):
     batch_size: PositiveInt
 
 
+class ObservationRecord(BaseModel):
+    node_id: NonBlank = Field(alias="nodeId")
+    observed_speed: Annotated[float, Field(ge=0, allow_inf_nan=False)] = Field(alias="observedSpeed")
+    bucket_start: AwareDatetime = Field(alias="bucketStart")
+    valid_until: AwareDatetime = Field(alias="validUntil")
+
+
 class PredictionRecord(BaseModel):
     node_id: NonBlank = Field(alias="nodeId")
     speed_ratio: Annotated[float, Field(ge=0, le=MAX_SPEED_RATIO)] = Field(alias="speedRatio")

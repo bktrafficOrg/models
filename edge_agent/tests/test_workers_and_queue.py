@@ -352,3 +352,37 @@ def test_grpc_ipv6_literal_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None
 
     assert client._resolve_host("2001:db8::10", 50051) == "2001:db8::10"
     resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["PUBLIC", "PRIVATE"])
+async def test_observation_upload_is_independent_of_prediction(mode: str) -> None:
+    import json
+    from edge_agent.src.domain.models import ObservationRecord
+
+    provider = AsyncMock()
+    provider.aggregate_bucket.return_value = [
+        ObservationRecord(nodeId="segment", observedSpeed=22.5,
+                          bucketStart=BUCKET_TIME - BUCKET, validUntil=BUCKET_TIME),
+    ]
+    state = RuntimeState()
+    state.fl_mode = mode
+    config = Config(agent_id="agent", agent_api_key="secret", nestjs_base_url="https://example.test")
+    requests = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as session:
+        job = AggregatorJob(provider, state, HttpClient(config, session))
+        assert await job.run_once(BUCKET_TIME + timedelta(minutes=1)) == BUCKET_TIME
+    if mode == "PRIVATE":
+        assert not requests
+    else:
+        request, = requests
+        assert request.url.path == "/nodes/observations"
+        assert json.loads(request.content) == {"observations": [{
+            "nodeId": "segment", "observedSpeed": 22.5,
+            "bucketStart": "2026-01-01T09:45:00Z", "validUntil": "2026-01-01T10:00:00Z",
+        }]}

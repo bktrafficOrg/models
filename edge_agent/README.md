@@ -57,6 +57,7 @@ Có thể gửi `node_id` thay cho `node_idx`. API trả 422 cho nút chưa có 
 - Mô hình Edge dùng ba đặc trưng của schema v1. Mô hình chỉ phát dự báo sau khi nạp được checkpoint và có dữ liệu camera hợp lệ trong cửa sổ đang xét.
 - Agent lưu loss đối chứng vào SQLite và gửi trường protobuf `baseline_loss`. FL Server dùng trường này khi Quality Gate chạy ở chế độ `RATIO` hoặc `BOTH`. Với kết nối từ xa qua proxy gRPC có TLS, đặt `grpc_tls: true`.
 - Cron gom dữ liệu tại phút 01, 16, 31 và 46. Các bucket được lưu theo UTC và đặc trưng giờ dùng múi giờ cấu hình.
+- Khi chốt bucket, Agent PUBLIC gửi trung bình tốc độ đo của từng node qua `POST /nodes/observations`. Payload ghi khoảng quan sát thật theo UTC, từ `bucketStart` đến `validUntil = bucketStart + 900s`. Bucket chỉ có dữ liệu nội suy không được gửi. Bản đồ đọc `GET /map/now` và đánh dấu khi dùng bucket liền trước.
 
 ## Sinh bindings và kiểm thử
 

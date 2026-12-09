@@ -154,7 +154,7 @@ def application(config: Config) -> FastAPI:
                             remote_epochs, metadata.local_training_cron or current.topology.local_training_cron
                         )
 
-                aggregator = AggregatorJob(provider, state)
+                aggregator = AggregatorJob(provider, state, http)
                 inference = InferenceJob(
                     provider, state, topology, http, config.confidence, refresh_metadata
                 )

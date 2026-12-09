@@ -14,7 +14,7 @@ import torch
 
 from ..core.constants import BUCKET, FEATURE_COLUMNS, MAX_SPEED_RATIO, SPATIAL_MAX_BUCKETS
 from ..core.interfaces import BaseDataProvider, TrafficFrame
-from ..domain.models import CameraPayload, NodeMetadata, Topology, utc_now
+from ..domain.models import CameraPayload, NodeMetadata, ObservationRecord, Topology, utc_now
 from .preprocessor import clock_features, floor_bucket, impute_ratio
 
 _SCHEMA = """
@@ -251,16 +251,19 @@ class SQLiteProvider(BaseDataProvider):
             )
         return ratio
 
-    async def aggregate_bucket(self, bucket_time: datetime) -> None:
+    async def aggregate_bucket(self, bucket_time: datetime) -> list[ObservationRecord]:
         if bucket_time != floor_bucket(bucket_time):
             raise ValueError("bucket_time must align to the 15-minute grid")
         iso = _utc_text(bucket_time)
         hour_sin, hour_cos = clock_features(bucket_time, self._zone)
         async with self._transaction() as db:
             raw = await self._rows(db, """
-                SELECT r.node_idx, AVG(r.speed_ratio) FROM traffic_raw_1m r
-                JOIN node_meta n ON n.node_idx = r.node_idx AND n.free_flow_version = r.free_flow_version
-                WHERE r.node_idx >= 0 AND r.recorded_at >= ? AND r.recorded_at < ? AND n.free_flow_speed > 0
+                SELECT r.node_idx,
+                       AVG(CASE WHEN n.free_flow_version = r.free_flow_version
+                                 AND n.free_flow_speed > 0 THEN r.speed_ratio END),
+                       AVG(r.raw_speed), n.node_id
+                FROM traffic_raw_1m r JOIN node_meta n ON n.node_idx = r.node_idx
+                WHERE r.node_idx >= 0 AND r.recorded_at >= ? AND r.recorded_at < ?
                 GROUP BY r.node_idx
             """, (_utc_text(bucket_time - BUCKET), iso))
             previous = await self._rows(db, """
@@ -269,7 +272,7 @@ class SQLiteProvider(BaseDataProvider):
                 WHERE a.node_idx >= 0 AND a.bucket_time >= ? AND a.bucket_time < ? AND a.is_valid = 1 AND a.is_imputed = 0
                 ORDER BY a.bucket_time
             """, (_utc_text(bucket_time - SPATIAL_MAX_BUCKETS * BUCKET), iso))
-            observations = {row[0]: row[1] for row in raw}
+            observations = {row[0]: row[1] for row in raw if row[1] is not None}
             last_observed = {
                 row[0]: (datetime.fromisoformat(row[1]), row[2]) for row in previous
             }
@@ -291,6 +294,12 @@ class SQLiteProvider(BaseDataProvider):
                     hour_cos=excluded.hour_cos, free_flow_version=excluded.free_flow_version,
                     is_imputed=excluded.is_imputed, is_valid=excluded.is_valid
             """, records)
+
+        return [
+            ObservationRecord(nodeId=row[3], observedSpeed=row[2],
+                              bucketStart=bucket_time - BUCKET, validUntil=bucket_time)
+            for row in raw
+        ]
 
     async def load_frames(
         self, start: datetime, end: datetime, *, limit: int | None = None

@@ -6,7 +6,7 @@ from urllib.parse import quote
 import httpx
 
 from ..core.constants import MAX_PREDICTION_BATCH, SCHEMA_VERSION
-from ..domain.models import Config, PulledMetadata, PredictionRecord, PulledTopology, TopologyCache
+from ..domain.models import Config, ObservationRecord, PulledMetadata, PredictionRecord, PulledTopology, TopologyCache
 
 
 class HttpClient:
@@ -54,6 +54,14 @@ class HttpClient:
     async def report_training_metrics(self, report: dict[str, object]) -> None:
         path = f"/agents/{quote(self._config.agent_id, safe='')}/training-metrics"
         await self._request("POST", path, body=report)
+
+    async def send_observations(self, records: list[ObservationRecord]) -> None:
+        for offset in range(0, len(records), MAX_PREDICTION_BATCH):
+            batch = records[offset : offset + MAX_PREDICTION_BATCH]
+            await self._request(
+                "POST", "/nodes/observations",
+                body={"observations": [record.model_dump(mode="json", by_alias=True) for record in batch]},
+            )
 
     async def send_predictions(self, records: list[PredictionRecord]) -> None:
         for offset in range(0, len(records), MAX_PREDICTION_BATCH):

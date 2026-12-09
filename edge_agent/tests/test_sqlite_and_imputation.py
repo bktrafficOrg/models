@@ -83,12 +83,16 @@ async def test_resample_and_all_imputation_tiers(tmp_path: Path) -> None:
         await provider.ingest(camera(0, 10.0, START - timedelta(minutes=10)))
         await provider.ingest(camera(0, 30.0, START - timedelta(minutes=2)))
         await provider.ingest(camera(1, 50.0, START))
-        await provider.aggregate_bucket(START)
+        observed, = await provider.aggregate_bucket(START)
+        assert observed.node_id == "one"
+        assert observed.observed_speed == 20
+        assert observed.bucket_start == START - BUCKET
+        assert observed.valid_until == START
         for offset in (1, 2, 5):
             bucket = START + offset * BUCKET
             await provider.ingest(camera(1, 40.0, bucket - timedelta(minutes=5)))
             await provider.aggregate_bucket(bucket)
-        await provider.aggregate_bucket(START + 6 * BUCKET)
+        assert await provider.aggregate_bucket(START + 6 * BUCKET) == []
 
         frames = await provider.load_frames(START, START + 6 * BUCKET)
         assert [frame.features[0, 0].item() for frame in frames] == pytest.approx(
