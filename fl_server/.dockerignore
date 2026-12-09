@@ -3,5 +3,7 @@
 !requirements.txt
 !src/
 !src/**
+!assets/
+!assets/initial_model.pt
 **/__pycache__/
 **/*.pyc

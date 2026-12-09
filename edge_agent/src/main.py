@@ -25,10 +25,12 @@ from .network.grpc_client import GrpcClient
 from .network.http_client import HttpClient
 from .providers.sqlite_provider import SQLiteProvider
 from .workers.aggregator_job import AggregatorJob
+from .workers.command_job import CommandJob
 from .workers.inference_job import InferenceJob
 from .workers.training_job import TrainingJob
 
 _LOGGER = logging.getLogger(__name__)
+_LOCAL_TRAINING_JOB_ID = "local_training_cron"
 
 
 async def _periodic(name: str, action: Callable[[], Awaitable[None]], interval: int) -> None:
@@ -136,29 +138,46 @@ def application(config: Config) -> FastAPI:
                     schedule = CronTrigger.from_crontab(expression, timezone=zone)
                     if local_cron is None:
                         scheduler.add_job(
-                            training._run_local, schedule, id="local_training",
+                            training._run_local, schedule, id=_LOCAL_TRAINING_JOB_ID,
                             coalesce=True, max_instances=1,
+                            **({} if topology.auto_local_train_enabled else {"next_run_time": None}),
                         )
+                    elif scheduler.get_job(_LOCAL_TRAINING_JOB_ID).next_run_time is None:
+                        scheduler.modify_job(_LOCAL_TRAINING_JOB_ID, trigger=schedule)
                     else:
-                        scheduler.reschedule_job("local_training", trigger=schedule)
+                        scheduler.reschedule_job(_LOCAL_TRAINING_JOB_ID, trigger=schedule)
                     local_cron = expression
 
                 async def refresh_metadata() -> None:
                     async with sync_lock:
                         metadata = await http.get_metadata()
                         state.fl_mode = metadata.fl_mode
+                        training.set_local_training_settings(
+                            metadata.local_training or current.topology.local_training
+                        )
                         remote_epochs = metadata.local_training_epochs
                         if remote_epochs is None:
                             remote_epochs = current.topology.local_training_epochs
                         apply_training_config(
                             remote_epochs, metadata.local_training_cron or current.topology.local_training_cron
                         )
+                        job = scheduler.get_job(_LOCAL_TRAINING_JOB_ID)
+                        if job is not None:
+                            if not metadata.auto_local_train_enabled and job.next_run_time is not None:
+                                scheduler.pause_job(_LOCAL_TRAINING_JOB_ID)
+                                _LOGGER.info("Automatic local training cron paused")
+                            elif metadata.auto_local_train_enabled and job.next_run_time is None:
+                                scheduler.resume_job(_LOCAL_TRAINING_JOB_ID)
+                                _LOGGER.info("Automatic local training cron resumed")
+                        commands.receive(metadata.pending_commands)
 
                 aggregator = AggregatorJob(provider, state, http)
                 inference = InferenceJob(
                     provider, state, topology, http, config.confidence, refresh_metadata
                 )
                 training = TrainingJob(provider, state, topology, grpc_client, config, http=http)
+                commands = CommandJob(http, aggregator, training)
+                training.set_local_training_settings(topology.local_training)
                 apply_training_config(topology.local_training_epochs, topology.local_training_cron)
                 try:
                     await training.load_local_checkpoint()
@@ -182,6 +201,7 @@ def application(config: Config) -> FastAPI:
                             training.invalidate_global_sync()
                         await run_cpu(lambda: _write_topology_cache(cache_path, latest))
                         current = latest
+                        training.set_local_training_settings(graph.local_training)
                         apply_training_config(graph.local_training_epochs, graph.local_training_cron)
                         if graph.fl_servers is not None and graph.fl_servers != previous.fl_servers:
                             _LOGGER.info(
@@ -235,6 +255,7 @@ def application(config: Config) -> FastAPI:
 
                 workers = [
                     asyncio.create_task(watch_topology()),
+                    asyncio.create_task(commands.run()),
                     asyncio.create_task(_periodic(
                         "metadata sync", refresh_metadata,
                         min(config.metadata_sync_seconds, MAX_METADATA_SYNC_SECONDS),

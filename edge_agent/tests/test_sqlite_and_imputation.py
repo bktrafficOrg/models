@@ -203,3 +203,27 @@ async def test_training_checkpoint_and_watermark_survive_reopen(tmp_path: Path) 
         replacement = (checkpoint[0], "fl-r2", "fl-r2", b"global weights")
         await provider.save_training_checkpoint(*replacement)
         assert await provider.load_training_checkpoint() == replacement
+
+
+@pytest.mark.asyncio
+async def test_force_aggregate_materializes_open_bucket_and_rebuilds_it_after_close(tmp_path: Path) -> None:
+    from edge_agent.src.core.runtime_state import RuntimeState
+    from edge_agent.src.workers.aggregator_job import AggregatorJob
+
+    async with SQLiteProvider(tmp_path / "traffic.db", GRAPH, zone=ZoneInfo("UTC")) as provider:
+        await provider.sync_metadata([node("one"), node("two")])
+        await provider.ingest(camera(0, 25, START - BUCKET))
+        await provider.ingest(camera(0, 20, START))
+        await provider.ingest(camera(0, 40, START + timedelta(minutes=9)))
+        job = AggregatorJob(provider, RuntimeState())
+
+        await job.force_aggregate(START + timedelta(minutes=5))
+        closed, partial = await provider.load_frames(START, START + BUCKET)
+        assert closed.observed.tolist() == [True, False]
+        assert partial.observed.tolist() == [True, False]
+        assert partial.features[0, 0].item() == pytest.approx(0.4)
+
+        await job.force_aggregate(START + BUCKET + timedelta(minutes=1))
+        _, finalized = await provider.load_frames(START, START + BUCKET)
+        assert finalized.features[0, 0].item() == pytest.approx(0.6)
+        assert await provider.list_unaggregated_buckets(START + BUCKET + timedelta(minutes=1)) == []

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -76,7 +77,7 @@ async def test_inference_excludes_past_forecasts_and_skips_locked_model() -> Non
     provider = AsyncMock()
     provider.load_frames.return_value = [TrafficFrame(
         BUCKET_TIME, torch.ones((2, 3)), torch.tensor([True, False]),
-        torch.tensor([True, False]), (3, 1),
+        torch.tensor([True, False]), (3, 1), torch.tensor([40.0, 0.0]),
     )]
     class Predictor(BasePredictor):
         def predict(self, features: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
@@ -164,11 +165,11 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
 
     config = Config.load(Path(__file__).resolve().parents[1] / "config/settings.yaml")
     config.local_training_epochs = 1
-    provider, transport = AsyncMock(), AsyncMock()
+    provider, transport, http = AsyncMock(), AsyncMock(), AsyncMock()
     provider.load_frames.return_value = [
         TrafficFrame(
             BUCKET_TIME + index * BUCKET, torch.full((1, 3), 0.5),
-            torch.tensor([True]), torch.tensor([True]), (1,),
+            torch.tensor([True]), torch.tensor([True]), (1,), torch.tensor([40.0]),
         )
         for index in range(96)
     ]
@@ -176,16 +177,28 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
     state.fl_mode = "PRIVATE"
     job = TrainingJob(
         provider, state, Topology(nodes={0: "one"}, edge_index=([], [])), transport, config,
-        http=AsyncMock(),
+        http=http,
     )
     frames = provider.load_frames.return_value
     provider.load_frames.return_value = frames[:-1]
     await job._run_local()
     assert state.model is None
+    skipped = http.report_local_training_metrics.await_args.args[0]
+    assert skipped["status"] == "skipped"
+    assert skipped["samplesCount"] == skipped["epochs"] == 0
+    assert skipped["trainedAt"].endswith("Z")
 
     provider.load_frames.return_value = frames
     await job._run_local()
     assert state.model is not None
+    completed = http.report_local_training_metrics.await_args.args[0]
+    assert completed["status"] == "completed"
+    assert completed["samplesCount"] == 96
+    assert completed["epochs"] == 1
+    assert completed["baseModelVersion"] == "scratch"
+    assert 0 <= completed["mae"] <= completed["rmse"]
+    assert completed["trainLoss"] >= 0
+    assert "valLoss" not in completed
     trained_model = state.model
     await job._run_local()
     assert state.model is trained_model
@@ -221,7 +234,7 @@ async def test_idle_public_poll_preserves_local_model_until_new_global_checkpoin
     provider.load_frames.return_value = [
         TrafficFrame(
             BUCKET_TIME + index * BUCKET, torch.full((1, 3), 0.5),
-            torch.tensor([True]), torch.tensor([True]), (1,),
+            torch.tensor([True]), torch.tensor([True]), (1,), torch.tensor([40.0]),
         )
         for index in range(96)
     ]
@@ -285,6 +298,28 @@ async def test_http_metadata_uses_configured_endpoint(base_url: str) -> None:
     assert metadata.local_training_epochs == 7
     assert metadata.local_training_cron == "15 4 * * *"
     assert metadata.nodes == []
+
+
+@pytest.mark.asyncio
+async def test_http_reports_local_training_to_authenticated_agent() -> None:
+    config = Config(
+        agent_id="edge/one", agent_api_key="test-key",
+        nestjs_base_url="https://control.example", nestjs_auth="bearer",
+    )
+    report = {
+        "status": "skipped", "samplesCount": 0, "epochs": 0,
+        "baseModelVersion": "scratch", "trainedAt": "2026-01-01T00:00:00.000Z",
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.raw_path == b"/api/agents/me/local-training-metrics"
+        assert request.headers["x-api-key"] == "test-key"
+        assert json.loads(request.content) == report
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
+        await HttpClient(config, session).report_local_training_metrics(report)
 
 
 def test_grpc_443_resolves_ipv4_and_uses_tls_sni(monkeypatch: pytest.MonkeyPatch) -> None:

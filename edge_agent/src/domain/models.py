@@ -192,6 +192,21 @@ class NodeMetadata(BaseModel):
     free_flow_version: PositiveInt = Field(alias="freeFlowVersion")
 
 
+class LocalTrainingSettings(BaseModel):
+    enforce_min_buckets: Annotated[bool, Field(strict=True)] = Field(
+        default=True, alias="enforceMinBuckets"
+    )
+    min_training_buckets: Annotated[int, Field(ge=1, le=10000, strict=True)] = Field(
+        default=96, alias="minTrainingBuckets"
+    )
+
+
+class PendingCommand(BaseModel):
+    command_id: NonBlank = Field(alias="commandId")
+    command: str
+    expires_at: AwareDatetime = Field(alias="expiresAt")
+
+
 class PulledMetadata(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -200,6 +215,9 @@ class PulledMetadata(BaseModel):
         default=None, alias="localTrainingEpochs"
     )
     local_training_cron: LocalTrainingCron | None = Field(default=None, alias="localTrainingCron")
+    auto_local_train_enabled: bool = Field(default=True, alias="autoLocalTrainEnabled")
+    local_training: LocalTrainingSettings | None = Field(default=None, alias="localTraining")
+    pending_commands: list[PendingCommand] = Field(default_factory=list, alias="pendingCommands")
     nodes: list[NodeMetadata]
 
 
@@ -237,6 +255,9 @@ class PulledTopology(Topology):
         default=None, alias="localTrainingEpochs"
     )
     local_training_cron: LocalTrainingCron | None = Field(default=None, alias="localTrainingCron")
+    auto_local_train_enabled: bool = Field(default=True, alias="autoLocalTrainEnabled")
+
+    local_training: LocalTrainingSettings = Field(default_factory=LocalTrainingSettings, alias="localTraining")
 
     @model_validator(mode="after")
     def validate_schema(self) -> "PulledTopology":

@@ -68,6 +68,8 @@ class TrainingWindows:
     inputs: Tensor
     targets: Tensor
     observed: Tensor
+    free_flow_speeds: Tensor
+    buckets_count: int
 
     @property
     def num_samples(self) -> int:
@@ -76,6 +78,7 @@ class TrainingWindows:
 
 def training_windows(frames: list[TrafficFrame]) -> TrainingWindows | None:
     inputs, targets, masks = [], [], []
+    bucket_offsets: set[int] = set()
     window_size = INPUT_STEPS + OUTPUT_STEPS
     for offset in range(len(frames) - window_size + 1):
         window = frames[offset : offset + window_size]
@@ -88,6 +91,10 @@ def training_windows(frames: list[TrafficFrame]) -> TrainingWindows | None:
             inputs.append(torch.stack([frame.features for frame in history], dim=1))
             targets.append(torch.stack([frame.features[:, 0] for frame in future], dim=1))
             masks.append(mask)
+            bucket_offsets.update(range(offset, offset + window_size))
     if not inputs:
         return None
-    return TrainingWindows(torch.stack(inputs), torch.stack(targets), torch.stack(masks))
+    return TrainingWindows(
+        torch.stack(inputs), torch.stack(targets), torch.stack(masks),
+        frames[0].free_flow_speeds, len(bucket_offsets),
+    )

@@ -1,9 +1,10 @@
 """Train on local observations and participate in federated rounds."""
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from math import isfinite
 from threading import Event
 
@@ -12,20 +13,19 @@ import httpx
 import torch
 from torch import Tensor
 
-from ..core.constants import SCHEMA_VERSION
+from ..core.constants import BUCKET, SCHEMA_VERSION
 from ..core.interfaces import BaseDataProvider
 from ..core.runtime_state import RuntimeState, run_cpu
-from ..domain.models import Config, GlobalModel, Topology, utc_now
+from ..domain.models import Config, GlobalModel, LocalTrainingSettings, Topology, utc_now
 from ..models.architecture import LightweightTrafficLSTM
 from ..models.fedprox_loss import FedProxLoss, MaskedHuberLoss, persistence_loss
 from ..network.grpc_client import GrpcClient, deserialize_weights, serialize_weights
 from ..network.http_client import HttpClient
 from ..network.proto.fl_service_pb2 import StatusResponse
-from ..providers.preprocessor import TrainingWindows, training_windows
+from ..providers.preprocessor import TrainingWindows, floor_bucket, training_windows
 
 _LOGGER = logging.getLogger(__name__)
 _GLOBAL_VERSION = re.compile(r"fl-r([0-9]+)")
-_MIN_LOCAL_BUCKETS = 96
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ def _checkpoint(model: GlobalModel) -> LightweightTrafficLSTM:
 
 def _train(
     checkpoint: GlobalModel, windows: TrainingWindows, edge_index: Tensor,
-    deadline_ms: int, cancelled: Event
+    deadline_ms: int, cancelled: Event, *, speed_errors: bool = False
 ) -> tuple[LightweightTrafficLSTM, bytes, Evaluation] | None:
     model = _checkpoint(checkpoint).train()
     global_parameters = {name: weight.detach().clone() for name, weight in model.named_parameters()}
@@ -91,7 +91,10 @@ def _train(
             count = int(observed.sum().item())
             predicted = model(inputs, edge_index)
             model_error += count * huber(predicted, targets, observed).item()
-            errors = (predicted - targets).masked_select(observed)
+            errors = predicted - targets
+            if speed_errors:
+                errors = errors * windows.free_flow_speeds[None, :, None]
+            errors = errors.masked_select(observed)
             absolute_error += errors.abs().sum().item()
             squared_error += errors.square().sum().item()
             baseline_error += count * persistence_loss(inputs, targets, observed).item()
@@ -118,6 +121,8 @@ class TrainingJob:
         self._http = http
         self._retention = timedelta(days=config.aggregate_retention_days)
         self._local_epochs = config.local_training_epochs
+        self._local_settings = LocalTrainingSettings()
+        self._local_training_lock = asyncio.Lock()
         self._local_model_path = config.local_model_path
         self._last_local_bucket = None
         self._standby_notice: str | None = None
@@ -128,6 +133,9 @@ class TrainingJob:
 
     def set_local_training_epochs(self, epochs: int) -> None:
         self._local_epochs = epochs
+
+    def set_local_training_settings(self, settings: LocalTrainingSettings) -> None:
+        self._local_settings = settings
 
     def invalidate_global_sync(self) -> None:
         """Refresh from the next primary without losing the current model's lineage."""
@@ -154,24 +162,72 @@ class TrainingJob:
         self._state.model_version = version
         self._state.global_model_version = base_version
 
+    def _base_model_version(self) -> str:
+        return self._state.global_model_version or self._state.model_version or "scratch"
+
+    async def _report_local(self, report: dict[str, object]) -> None:
+        report["trainedAt"] = utc_now().isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        try:
+            await self._http.report_local_training_metrics(report)
+            _LOGGER.info("Reported local training metrics (status=%s)", report["status"])
+        except httpx.HTTPError as exc:
+            _LOGGER.warning("Could not report local training metrics: %s", exc)
+
     async def _run_local(self) -> None:
+        if self._local_training_lock.locked():
+            _LOGGER.info("Scheduled local training skipped: a run is already in progress")
+            return
+        await self.run_local_training()
+
+    async def run_local_training(
+        self, *, ignore_checkpoint: bool = False, manual_trigger: bool = False,
+        bypass_min_buckets: bool = False,
+    ) -> bool:
+        async with self._local_training_lock:
+            return await self._train_local(ignore_checkpoint, manual_trigger, bypass_min_buckets)
+
+    async def _train_local(
+        self, ignore_checkpoint: bool, manual_trigger: bool, bypass_min_buckets: bool,
+    ) -> bool:
         epochs = self._local_epochs
         if not epochs:
-            return
+            _LOGGER.info("Local training skipped: epochs is 0")
+            return False
+        _LOGGER.info("Local training started (epochs=%d)", epochs)
 
         now = utc_now()
         edge_index = self._edge_index
-        frames = await self._provider.load_frames(now - self._retention, now)
+        settings = self._local_settings
+        checkpoint = self._last_local_bucket
+        start, end = now - self._retention, now
+        if ignore_checkpoint:
+            start = datetime.min.replace(tzinfo=now.tzinfo)
+            end = datetime.max.replace(tzinfo=now.tzinfo)
+        elif manual_trigger and checkpoint is not None:
+            start = max(start, checkpoint + BUCKET)
+        frames = await self._provider.load_frames(start, end)
         new_buckets = {
             frame.bucket_time for frame in frames
-            if (self._last_local_bucket is None or frame.bucket_time > self._last_local_bucket)
+            if (ignore_checkpoint or checkpoint is None or frame.bucket_time > checkpoint)
             and frame.observed.any().item()
         }
-        if len(new_buckets) < _MIN_LOCAL_BUCKETS:
-            return
-        windows = await run_cpu(lambda: training_windows(frames))
+        windows = None
+        bypass_minimum = bypass_min_buckets or (manual_trigger and ignore_checkpoint)
+        enforce_minimum = settings.enforce_min_buckets and not bypass_minimum
+        if new_buckets and (not enforce_minimum or len(new_buckets) >= settings.min_training_buckets):
+            windows = await run_cpu(lambda: training_windows(frames))
         if windows is None:
-            return
+            _LOGGER.info(
+                "Local training skipped: %d new buckets (minimum %d, enforced=%s) or no valid windows",
+                len(new_buckets), settings.min_training_buckets, enforce_minimum,
+            )
+            await self._report_local({
+                "status": "skipped",
+                "epochs": 0,
+                "samplesCount": 0,
+                "baseModelVersion": self._base_model_version(),
+            })
+            return False
 
         def train_local():
             current = self._state.model
@@ -180,24 +236,43 @@ class TrainingJob:
                 weights=serialize_weights(model.state_dict()), model_version="local", proximal_mu=0.0,
                 learning_rate=0.001, local_epochs=epochs, batch_size=16,
             )
-            return _train(checkpoint, windows, edge_index, 0, cancelled)
+            return _train(checkpoint, windows, edge_index, 0, cancelled, speed_errors=True)
 
         cancelled = Event()
         async with self._state.model_lock:
+            base_version = self._base_model_version()
             result = await run_cpu(train_local, on_cancel=cancelled.set)
-            if result is not None and edge_index is self._edge_index:
-                model, weights, evaluation = result
-                bucket = max(new_buckets)
-                await self._provider.save_training_checkpoint(
-                    bucket, "local", self._state.global_model_version, weights
-                )
-                self._state.model = model
-                self._state.model_version = "local"
-                self._last_local_bucket = bucket
-                _LOGGER.info(
-                    "Local training completed (loss=%.4f, baseline=%.4f)",
-                    evaluation.train_loss, evaluation.baseline_loss,
-                )
+            if result is None or edge_index is not self._edge_index:
+                return False
+            model, weights, evaluation = result
+            # An open bucket can be used for a manual retrain, but still has to be finalized.
+            bucket = max(
+                (bucket for bucket in new_buckets if bucket <= now),
+                default=floor_bucket(now),
+            )
+            if checkpoint is not None:
+                bucket = max(bucket, checkpoint)
+            await self._provider.save_training_checkpoint(
+                bucket, "local", self._state.global_model_version, weights
+            )
+            self._state.model = model
+            self._state.model_version = "local"
+            self._last_local_bucket = bucket
+
+        _LOGGER.info(
+            "Local training completed (loss=%.4f, baseline=%.4f)",
+            evaluation.train_loss, evaluation.baseline_loss,
+        )
+        await self._report_local({
+            "status": "completed",
+            "epochs": epochs,
+            "trainLoss": evaluation.train_loss,
+            "mae": evaluation.mae,
+            "rmse": evaluation.rmse,
+            "samplesCount": windows.buckets_count,
+            "baseModelVersion": base_version,
+        })
+        return True
 
     async def run_once(self) -> None:
         if self._state.fl_mode == "PRIVATE":

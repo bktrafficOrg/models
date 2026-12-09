@@ -57,41 +57,52 @@ class ModelRegistry:
         checkpoints_dir: str | Path = _DEFAULT_CHECKPOINTS_DIR,
         *,
         model_factory: Callable[[], nn.Module] = LightweightTrafficLSTM,
+        initial_weights_path: str | Path | None = None,
     ) -> None:
         self._checkpoints_dir = Path(checkpoints_dir).resolve()
         self._history_dir = self._checkpoints_dir / "history"
         self._latest_path = self._checkpoints_dir / "global_latest.pt"
         self._registry_path = self._checkpoints_dir / "registry.json"
         self._model_factory = model_factory
+        self._initial_weights_path = Path(initial_weights_path) if initial_weights_path is not None else None
 
     def initialize_if_empty(self) -> None:
-        """Create Round 0 if either primary file is absent or restore an outdated latest file."""
+        """Create Round 0 without a registry, or restore the latest file from the committed snapshot."""
         with self._lock:
             try:
                 if self._registry_path.exists():
                     metadata = self._read_registry()
                     snapshot_path = self._snapshot_path(metadata["current_round"])
                     snapshot = snapshot_path.read_bytes()
-                    weights = self.deserialize_weights(snapshot)
-                    expected = self._model_factory().state_dict()
-                    if weights.keys() != expected.keys() or any(
-                        weights[name].shape != tensor.shape or weights[name].dtype != tensor.dtype
-                        for name, tensor in expected.items()
-                    ):
-                        raise InvalidWeightsError(f"Checkpoint {snapshot_path} has an incompatible model schema")
+                    self._validate_model_schema(snapshot, snapshot_path)
                     if not self._latest_path.exists() or self._latest_path.read_bytes() != snapshot:
                         atomic_write(self._latest_path, snapshot)
                     return
 
                 if self._latest_path.exists():
                     self.deserialize_weights(self._latest_path.read_bytes())
+                if self._initial_weights_path is None:
+                    weights = _state_dict(self._model_factory().cpu().state_dict())
+                    initial_checkpoint = _serialize_weights(weights)
+                else:
+                    initial_checkpoint = self._initial_weights_path.read_bytes()
+                    self._validate_model_schema(initial_checkpoint, self._initial_weights_path)
+
                 self._history_dir.mkdir(parents=True, exist_ok=True)
-                weights = _state_dict(self._model_factory().cpu().state_dict())
-                self._publish(_serialize_weights(weights), 0, [])
+                self._publish(initial_checkpoint, 0, [])
             except (OSError, RuntimeError, InvalidWeightsError) as exc:
                 raise ModelRegistryError(
                     f"Could not initialize checkpoints in {self._checkpoints_dir}: {exc}"
                 ) from exc
+
+    def _validate_model_schema(self, payload: bytes, path: Path) -> None:
+        weights = self.deserialize_weights(payload)
+        expected = self._model_factory().state_dict()
+        if weights.keys() != expected.keys() or any(
+            weights[name].shape != tensor.shape or weights[name].dtype != tensor.dtype
+            for name, tensor in expected.items()
+        ):
+            raise InvalidWeightsError(f"Checkpoint {path} has an incompatible model schema")
 
     def get_latest_weights_bytes(self) -> tuple[int, str, bytes]:
         """Return metadata and CPU weights from the same committed version."""

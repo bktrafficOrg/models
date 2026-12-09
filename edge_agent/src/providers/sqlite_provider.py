@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS traffic_raw_1m (
     free_flow_version INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS traffic_raw_time_node ON traffic_raw_1m(recorded_at, node_idx);
+CREATE TABLE IF NOT EXISTS partial_aggregation_buckets (
+    bucket_time TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS traffic_agg_15m (
     bucket_time TEXT NOT NULL,
     node_idx INTEGER NOT NULL REFERENCES node_meta(node_idx),
@@ -251,7 +254,50 @@ class SQLiteProvider(BaseDataProvider):
             )
         return ratio
 
+    async def list_unaggregated_buckets(self, now: datetime) -> list[datetime]:
+        # Bucket times label the end of each window, including the current partial window.
+        async with self._lock:
+            rows = await self._rows(self._db, """
+                WITH raw_buckets AS (
+                    SELECT DISTINCT r.node_idx, r.free_flow_version,
+                        strftime('%Y-%m-%dT%H:%M:%S',
+                            (unixepoch(substr(r.recorded_at, 1, 19)) / 900 + 1) * 900,
+                            'unixepoch') || '.000000+00:00' AS bucket_time
+                    FROM traffic_raw_1m r JOIN node_meta n ON n.node_idx = r.node_idx
+                    WHERE r.node_idx >= 0 AND n.free_flow_version = r.free_flow_version
+                      AND n.free_flow_speed > 0 AND r.recorded_at >= ? AND r.recorded_at < ?
+                )
+                SELECT DISTINCT r.bucket_time FROM raw_buckets r
+                LEFT JOIN traffic_agg_15m a
+                    ON a.bucket_time = r.bucket_time AND a.node_idx = r.node_idx
+                    AND a.free_flow_version = r.free_flow_version
+                    AND a.is_valid = 1 AND a.is_imputed = 0
+                WHERE a.bucket_time IS NULL
+                UNION
+                SELECT bucket_time FROM partial_aggregation_buckets WHERE bucket_time > ? AND bucket_time <= ?
+                ORDER BY bucket_time
+            """, (
+                _utc_text(now - self._raw_retention), _utc_text(floor_bucket(now)),
+                _utc_text(now - self._raw_retention + BUCKET), _utc_text(floor_bucket(now)),
+            ))
+        return [datetime.fromisoformat(row[0]) for row in rows]
+
     async def aggregate_bucket(self, bucket_time: datetime) -> list[ObservationRecord]:
+        return await self.aggregate_15m_bucket(bucket_time)
+
+    async def aggregate_15m_bucket(
+        self, target_bucket_time: datetime | None = None, allow_partial: bool = False,
+        *, now: datetime | None = None,
+    ) -> list[ObservationRecord]:
+        now = now if now is not None else utc_now()
+        bucket_time = target_bucket_time
+        if bucket_time is None:
+            bucket_time = floor_bucket(now)
+            if allow_partial:
+                bucket_time += BUCKET
+        partial = bucket_time > now
+        if partial and (not allow_partial or bucket_time > floor_bucket(now) + BUCKET):
+            raise ValueError("bucket_time must refer to a closed bucket or the current partial bucket")
         if bucket_time != floor_bucket(bucket_time):
             raise ValueError("bucket_time must align to the 15-minute grid")
         iso = _utc_text(bucket_time)
@@ -265,7 +311,9 @@ class SQLiteProvider(BaseDataProvider):
                 FROM traffic_raw_1m r JOIN node_meta n ON n.node_idx = r.node_idx
                 WHERE r.node_idx >= 0 AND r.recorded_at >= ? AND r.recorded_at < ?
                 GROUP BY r.node_idx
-            """, (_utc_text(bucket_time - BUCKET), iso))
+            """, (_utc_text(bucket_time - BUCKET), _utc_text(min(bucket_time, now))))
+            if partial and not any(row[1] is not None for row in raw):
+                return []
             previous = await self._rows(db, """
                 SELECT a.node_idx, a.bucket_time, a.speed_ratio FROM traffic_agg_15m a
                 JOIN node_meta n ON n.node_idx = a.node_idx AND n.free_flow_version = a.free_flow_version
@@ -294,6 +342,12 @@ class SQLiteProvider(BaseDataProvider):
                     hour_cos=excluded.hour_cos, free_flow_version=excluded.free_flow_version,
                     is_imputed=excluded.is_imputed, is_valid=excluded.is_valid
             """, records)
+            if partial:
+                await db.execute(
+                    "INSERT OR IGNORE INTO partial_aggregation_buckets VALUES (?)", (iso,)
+                )
+            else:
+                await db.execute("DELETE FROM partial_aggregation_buckets WHERE bucket_time = ?", (iso,))
 
         return [
             ObservationRecord(nodeId=row[3], observedSpeed=row[2],
@@ -344,6 +398,7 @@ class SQLiteProvider(BaseDataProvider):
                 torch.tensor(observed, dtype=torch.bool),
                 torch.tensor(valid, dtype=torch.bool),
                 tuple(row["current_version"] for row in group),
+                torch.tensor([row["free_flow_speed"] or 0.0 for row in group], dtype=torch.float32),
             ))
         return frames
 
@@ -398,6 +453,10 @@ class SQLiteProvider(BaseDataProvider):
             await db.execute(
                 "DELETE FROM traffic_raw_1m WHERE recorded_at < ?",
                 (_utc_text(now - self._raw_retention),),
+            )
+            await db.execute(
+                "DELETE FROM partial_aggregation_buckets WHERE bucket_time <= ?",
+                (_utc_text(now - self._raw_retention + BUCKET),),
             )
             await db.execute(
                 "DELETE FROM traffic_agg_15m WHERE bucket_time < ?",

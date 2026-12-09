@@ -16,6 +16,7 @@ class TrafficFrame:
     observed: Tensor
     valid: Tensor
     versions: tuple[int, ...]
+    free_flow_speeds: Tensor
 
 
 class BaseDataProvider(ABC):
@@ -40,6 +41,17 @@ class BaseDataProvider(ABC):
 
     @abstractmethod
     async def aggregate_bucket(self, bucket_time: datetime) -> list[ObservationRecord]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def list_unaggregated_buckets(self, now: datetime) -> list[datetime]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def aggregate_15m_bucket(
+        self, target_bucket_time: datetime | None = None, allow_partial: bool = False,
+        *, now: datetime | None = None,
+    ) -> list[ObservationRecord]:
         raise NotImplementedError
 
     @abstractmethod

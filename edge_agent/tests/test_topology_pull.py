@@ -121,6 +121,7 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
     metadata_status = 200
     remote_epochs = 7
     remote_cron = "15 3 * * *"
+    auto_local_train_enabled = None
     scheduler = AsyncIOScheduler()
     monkeypatch.setattr("edge_agent.src.main.AsyncIOScheduler", lambda **_: scheduler)
     fallback_polls: list[tuple[int, int, list[str]]] = []
@@ -131,6 +132,9 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
             return httpx.Response(metadata_status, json={
                 "flMode": "PUBLIC", "localTrainingEpochs": remote_epochs,
                 "localTrainingCron": remote_cron, "nodes": [],
+                **({} if auto_local_train_enabled is None else {
+                    "autoLocalTrainEnabled": auto_local_train_enabled,
+                }),
             })
         etag = f'"v{version}"'
         if request.headers.get("if-none-match") == etag:
@@ -172,8 +176,8 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
                     break
                 await asyncio.sleep(0.01)
             assert not fallback_seen.is_set()
-            assert str(scheduler.get_job("local_training").trigger.fields[-2]) == "15"
-            scheduler.modify_job("local_training", next_run_time=utc_now())
+            assert str(scheduler.get_job("local_training_cron").trigger.fields[-2]) == "15"
+            scheduler.modify_job("local_training_cron", next_run_time=utc_now())
             await asyncio.wait_for(fallback_seen.wait(), timeout=5)
             assert fallback_polls[0] == (200, 7, ["first:443", "second:443"])
             assert "FL sync failed for server first at first:443" in caplog.text
@@ -183,7 +187,7 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
             metadata_status = 503
             await asyncio.sleep(1.1)
             fallback_seen.clear()
-            scheduler.modify_job("local_training", next_run_time=utc_now())
+            scheduler.modify_job("local_training_cron", next_run_time=utc_now())
             await asyncio.wait_for(fallback_seen.wait(), timeout=5)
             assert fallback_polls[-1] == (503, 7, ["first:443", "second:443"])
 
@@ -196,13 +200,25 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
             assert json.loads(cache.read_bytes())["topology"]["fl_servers"] == []
             metadata_status = 200
             remote_epochs = 9
+            auto_local_train_enabled = False
             remote_cron = "30 4 * * *"
             for _ in range(100):
-                if str(scheduler.get_job("local_training").trigger.fields[-2]) == "30":
+                if str(scheduler.get_job("local_training_cron").trigger.fields[-2]) == "30":
                     break
                 await asyncio.sleep(0.02)
-            assert str(scheduler.get_job("local_training").trigger.fields[-2]) == "30"
+            job = scheduler.get_job("local_training_cron")
+            assert str(job.trigger.fields[-2]) == "30"
+            assert job.next_run_time is None
+            assert "Automatic local training cron paused" in caplog.text
+
+            auto_local_train_enabled = True
+            for _ in range(100):
+                if scheduler.get_job("local_training_cron").next_run_time is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert scheduler.get_job("local_training_cron").next_run_time is not None
+            assert "Automatic local training cron resumed" in caplog.text
             fallback_seen.clear()
-            scheduler.modify_job("local_training", next_run_time=utc_now())
+            scheduler.modify_job("local_training_cron", next_run_time=utc_now())
             await asyncio.wait_for(fallback_seen.wait(), timeout=5)
             assert fallback_polls[-1] == (200, 9, ["first:443", "second:443"])

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import signal
 from contextlib import ExitStack
 from datetime import UTC, datetime
@@ -55,7 +56,11 @@ def main() -> int:
 
             config = LocalConfig.from_env_and_optional_yaml()
             control_plane = ControlPlaneClient(config)
-            manager = RoundManager(ModelRegistry(config.checkpoint_dir))
+            registry = ModelRegistry(
+                config.checkpoint_dir,
+                initial_weights_path=os.environ.get("FL_INITIAL_WEIGHTS_PATH") or None,
+            )
+            manager = RoundManager(registry)
             server = GrpcServer(config, manager, control_plane)
             config_manager = ConfigManager(config, manager, control_plane)
             cleanup.callback(config_manager.stop)

@@ -24,6 +24,7 @@
 *.sqlite
 *.sqlite3
 *.pt
+!/fl_server/assets/initial_model.pt
 *.pth
 *.onnx
 *.ckpt

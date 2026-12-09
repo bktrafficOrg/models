@@ -51,9 +51,23 @@ class HttpClient:
             response = await self._request("GET", path)
         return PulledMetadata.model_validate(response.json())
 
+    async def acknowledge_command(self, command_id: str, status: str) -> None:
+        agent_id = quote(self._config.agent_id, safe='')
+        await self._request(
+            "POST", f"/agents/{agent_id}/commands/{quote(command_id, safe='')}/ack",
+            body={"status": status},
+            headers={"x-api-key": self._config.agent_api_key.get_secret_value()},
+        )
+
     async def report_training_metrics(self, report: dict[str, object]) -> None:
         path = f"/agents/{quote(self._config.agent_id, safe='')}/training-metrics"
         await self._request("POST", path, body=report)
+
+    async def report_local_training_metrics(self, report: dict[str, object]) -> None:
+        await self._request(
+            "POST", "/api/agents/me/local-training-metrics", body=report,
+            headers={"x-api-key": self._config.agent_api_key.get_secret_value()},
+        )
 
     async def send_observations(self, records: list[ObservationRecord]) -> None:
         for offset in range(0, len(records), MAX_PREDICTION_BATCH):

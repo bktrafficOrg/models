@@ -49,11 +49,12 @@ def test_training_retains_checkpoint_schema_and_computes_baseline() -> None:
     frames = [
         TrafficFrame(
             start + i * BUCKET, torch.ones((2, 3)), torch.tensor([True, i != 5]),
-            torch.ones(2, dtype=torch.bool), (1, 1)
+            torch.ones(2, dtype=torch.bool), (1, 1), torch.full((2,), 40.0),
         ) for i in range(11)
     ]
     windows = training_windows(frames)
     assert windows is not None and windows.inputs.shape == (2, 2, 4, 3)
+    assert windows.buckets_count == 11
     assert windows.targets.shape == (2, 2, 6)
     assert persistence_loss(windows.inputs, windows.targets, windows.observed).item() == 0
     assert not windows.observed[0, 1, 1]
@@ -70,3 +71,11 @@ def test_training_retains_checkpoint_schema_and_computes_baseline() -> None:
     assert evaluation.train_loss >= 0 and evaluation.baseline_loss == 0
     assert 0 <= evaluation.mae <= evaluation.rmse + 1e-7
     assert deserialize_weights(payload)["gcn.linear.weight"].shape == (16, len(FEATURE_COLUMNS))
+
+    speed_result = _train(
+        checkpoint, windows, torch.tensor([[0, 1], [1, 0]]), 0, Event(), speed_errors=True
+    )
+    assert speed_result is not None
+    speed_evaluation = speed_result[2]
+    assert abs(speed_evaluation.mae - 40 * evaluation.mae) < 1e-5
+    assert abs(speed_evaluation.rmse - 40 * evaluation.rmse) < 1e-5

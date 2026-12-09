@@ -35,6 +35,7 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     MKL_NUM_THREADS=1 \
     MALLOC_ARENA_MAX=2 \
     CHECKPOINT_DIR=/app/checkpoints \
+    FL_INITIAL_WEIGHTS_PATH=/app/assets/initial_model.pt \
     FL_CONFIG_PATH=/app/config/server.yaml
 
 RUN useradd --create-home --uid 1000 appuser \
@@ -43,6 +44,8 @@ RUN useradd --create-home --uid 1000 appuser \
 
 COPY --from=build --chown=appuser:appuser /opt/venv /opt/venv
 COPY --from=build --chown=appuser:appuser /build/fl_server/src ./fl_server/src
+
+COPY assets/initial_model.pt /app/assets/initial_model.pt
 
 USER appuser
 
