@@ -39,13 +39,15 @@ class BaseDataProvider(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def has_submission(self, round_id: int, deadline_ms: int) -> bool:
+    async def has_submission(
+        self, round_id: int, deadline_ms: int, *, server_id: str = ""
+    ) -> bool:
         raise NotImplementedError
 
     @abstractmethod
     async def log_training(
         self, round_id: int, deadline_ms: int, model_version: str, num_samples: int,
-        train_loss: float, baseline_loss: float, accepted: bool
+        train_loss: float, baseline_loss: float, accepted: bool, *, server_id: str = ""
     ) -> None:
         raise NotImplementedError
 

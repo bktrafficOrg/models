@@ -34,6 +34,39 @@ async def test_named_topology_reopens_legacy_sqlite(tmp_path: Path) -> None:
         pass
 
 
+@pytest.mark.asyncio
+async def test_training_log_migrates_and_deduplicates_rounds_per_server(tmp_path: Path) -> None:
+    path = tmp_path / "traffic.db"
+    async with aiosqlite.connect(path) as connection:
+        await connection.executescript("""
+            CREATE TABLE training_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                round_id INTEGER NOT NULL,
+                deadline_unix_ms INTEGER NOT NULL,
+                model_version TEXT NOT NULL,
+                num_samples INTEGER NOT NULL,
+                train_loss REAL NOT NULL,
+                baseline_loss REAL NOT NULL,
+                accepted INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (round_id, deadline_unix_ms)
+            );
+            INSERT INTO training_log VALUES (1, 7, 123, 'legacy', 10, 0.5, 1.0, 1, '2026-01-01');
+        """)
+
+    async with SQLiteProvider(path, zone=ZoneInfo("UTC")) as provider:
+        assert await provider.has_submission(7, 123)
+        for server_id in ("first", "second"):
+            assert not await provider.has_submission(7, 123, server_id=server_id)
+            await provider.log_training(7, 123, "model", 10, 0.5, 1.0, True, server_id=server_id)
+            await provider.log_training(7, 123, "duplicate", 10, 0.5, 1.0, True, server_id=server_id)
+            assert await provider.has_submission(7, 123, server_id=server_id)
+
+    async with SQLiteProvider(path, zone=ZoneInfo("UTC")), aiosqlite.connect(path) as connection:
+        async with connection.execute("SELECT server_id, model_version FROM training_log ORDER BY id") as cursor:
+            assert list(await cursor.fetchall()) == [("", "legacy"), ("first", "model"), ("second", "model")]
+
+
 def node(name: str, version: int = 1, speed: float = 50.0) -> NodeMetadata:
     return NodeMetadata(nodeId=name, freeFlowSpeed=speed, freeFlowVersion=version)
 

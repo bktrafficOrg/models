@@ -45,8 +45,12 @@ CREATE TABLE IF NOT EXISTS traffic_agg_15m (
     is_valid INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (bucket_time, node_idx)
 );
+"""
+
+_TRAINING_LOG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS training_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id TEXT NOT NULL DEFAULT '',
     round_id INTEGER NOT NULL,
     deadline_unix_ms INTEGER NOT NULL,
     model_version TEXT NOT NULL,
@@ -55,7 +59,7 @@ CREATE TABLE IF NOT EXISTS training_log (
     baseline_loss REAL NOT NULL,
     accepted INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    UNIQUE (round_id, deadline_unix_ms)
+    UNIQUE (server_id, round_id, deadline_unix_ms)
 );
 """
 
@@ -88,8 +92,9 @@ class SQLiteProvider(BaseDataProvider):
         try:
             await self._connection.executescript(
                 "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
-                + _SCHEMA
+                + _SCHEMA + _TRAINING_LOG_SCHEMA
             )
+            await self._migrate_training_log()
             if self._topology is not None:
                 await self.apply_topology(self._topology)
         except BaseException:
@@ -109,6 +114,22 @@ class SQLiteProvider(BaseDataProvider):
         if self._connection is None:
             raise RuntimeError("SQLiteProvider is closed")
         return self._connection
+
+    async def _migrate_training_log(self) -> None:
+        async with self._transaction() as db:
+            columns = await self._rows(db, "PRAGMA table_info(training_log)")
+            if any(column["name"] == "server_id" for column in columns):
+                return
+            await db.execute("ALTER TABLE training_log RENAME TO legacy_training_log")
+            await db.execute(_TRAINING_LOG_SCHEMA)
+            fields = (
+                "id, round_id, deadline_unix_ms, model_version, num_samples, "
+                "train_loss, baseline_loss, accepted, created_at"
+            )
+            await db.execute(
+                f"INSERT INTO training_log ({fields}) SELECT {fields} FROM legacy_training_log"
+            )
+            await db.execute("DROP TABLE legacy_training_log")
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
@@ -310,25 +331,28 @@ class SQLiteProvider(BaseDataProvider):
             ))
         return frames
 
-    async def has_submission(self, round_id: int, deadline_ms: int) -> bool:
+    async def has_submission(
+        self, round_id: int, deadline_ms: int, *, server_id: str = ""
+    ) -> bool:
         async with self._lock:
             return bool(await self._rows(
-                self._db, "SELECT 1 FROM training_log WHERE round_id = ? AND deadline_unix_ms = ?",
-                (round_id, deadline_ms),
+                self._db, "SELECT 1 FROM training_log "
+                "WHERE server_id = ? AND round_id = ? AND deadline_unix_ms = ?",
+                (server_id, round_id, deadline_ms),
             ))
 
     async def log_training(
         self, round_id: int, deadline_ms: int, model_version: str, num_samples: int,
-        train_loss: float, baseline_loss: float, accepted: bool
+        train_loss: float, baseline_loss: float, accepted: bool, *, server_id: str = ""
     ) -> None:
         async with self._transaction() as db:
             await db.execute("""
                 INSERT INTO training_log (
-                    round_id, deadline_unix_ms, model_version, num_samples, train_loss,
+                    server_id, round_id, deadline_unix_ms, model_version, num_samples, train_loss,
                     baseline_loss, accepted, created_at
-                ) VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(round_id,deadline_unix_ms) DO NOTHING
-            """, (round_id, deadline_ms, model_version, num_samples, train_loss,
+                ) VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(server_id,round_id,deadline_unix_ms) DO NOTHING
+            """, (server_id, round_id, deadline_ms, model_version, num_samples, train_loss,
                   baseline_loss, int(accepted), _utc_text(utc_now())))
 
     async def clean_old_records(self, now: datetime) -> None:

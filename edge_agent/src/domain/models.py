@@ -182,16 +182,26 @@ class PulledNode(TopologyNode):
     free_flow_version: PositiveInt = Field(alias="freeFlowVersion")
 
 
+class FlServerEndpoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: NonBlank
+    name: str
+    grpc_addr: NonBlank
+
+
 class PulledTopology(Topology):
     node_records: dict[int, PulledNode] = Field(alias="nodes")
     agent_id: NonBlank = Field(alias="agentId")
     schema_version: str = Field(alias="schemaVersion")
+    # Accept older topology payloads and caches without using their coordinator address.
     fl_server_addr: NonBlank | None = Field(
         default=None,
         validation_alias=AliasChoices("flServerAddr", "grpcFlServer"),
         serialization_alias="flServerAddr",
     )
     fl_mode: Literal["PUBLIC", "PRIVATE"] = Field(alias="flMode")
+    fl_servers: list[FlServerEndpoint] | None = None
 
     @model_validator(mode="after")
     def validate_schema(self) -> "PulledTopology":

@@ -74,8 +74,8 @@ class GrpcClient:
     def has_target(self) -> bool:
         return bool(self._target)
 
-    async def set_server_address(self, address: str | None) -> bool:
-        target = self._config.grpc_target(address)
+    async def set_server_address(self, address: str | None, *, use_config: bool = True) -> bool:
+        target = self._config.grpc_target(address) if use_config else (address or "")
         if target == self._target:
             return False
         await self.close()

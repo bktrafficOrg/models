@@ -170,7 +170,7 @@ class TrainingJob:
         if self._state.fl_mode != "PUBLIC":
             return
         try:
-            await self._run_federated()
+            await self.run_federated()
         except grpc.RpcError as exc:
             if exc.code() == grpc.StatusCode.FAILED_PRECONDITION:
                 _LOGGER.error("Skipping FL participation: %s", exc.details())
@@ -183,18 +183,23 @@ class TrainingJob:
         else:
             self._standby_notice = None
 
-    async def _run_federated(self) -> None:
-        status = await self._grpc.get_round_status(self._state.global_model_version)
+    async def run_federated(self, *, server_id: str = "", publish_model: bool = True) -> None:
+        if self._state.fl_mode != "PUBLIC":
+            return
+        version = self._state.global_model_version if publish_model else ""
+        status = await self._grpc.get_round_status(version)
         if self._state.fl_mode != "PUBLIC":
             return
         if not status.training_active:
-            if status.target_model_version != self._state.global_model_version or self._state.model is None:
+            if publish_model and (status.target_model_version != version or self._state.model is None):
                 await self._install(await self._grpc.download())
             return
 
         round_id = int(status.round_id)
         deadline_ms = _deadline(status)
-        if _expired(deadline_ms) or await self._provider.has_submission(round_id, deadline_ms):
+        if _expired(deadline_ms) or await self._provider.has_submission(
+            round_id, deadline_ms, server_id=server_id
+        ):
             return
         now = utc_now()
         frames = await self._provider.load_frames(now - self._retention, now)
@@ -202,7 +207,7 @@ class TrainingJob:
         if self._state.fl_mode != "PUBLIC":
             return
         if windows is None:
-            if self._state.model is None:
+            if publish_model and self._state.model is None:
                 await self._install(await self._grpc.download(round_id))
             return
 
@@ -220,9 +225,10 @@ class TrainingJob:
             model, payload, evaluation = trained
             trained_at = utc_now()
             version = f"{status.target_model_version}-local"
-            self._state.model = model
-            self._state.model_version = version
-            self._state.global_model_version = checkpoint.model_version
+            if publish_model:
+                self._state.model = model
+                self._state.model_version = version
+                self._state.global_model_version = checkpoint.model_version
 
         if self._state.fl_mode != "PUBLIC":
             return
@@ -237,6 +243,7 @@ class TrainingJob:
         await self._provider.log_training(
             round_id, deadline_ms, version, windows.num_samples,
             evaluation.train_loss, evaluation.baseline_loss, response.accepted,
+            server_id=server_id,
         )
         if self._state.fl_mode == "PUBLIC":
             try:

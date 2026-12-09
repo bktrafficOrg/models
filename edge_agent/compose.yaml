@@ -10,7 +10,6 @@ services:
       - BACKEND_URL
       - NESTJS_AUTH
       - PREDICTIONS_PATH
-      - GRPC_FL_SERVER
       - GRPC_TLS
       - LOCAL_MODEL_PATH
       - LOCAL_TRAINING_EPOCHS

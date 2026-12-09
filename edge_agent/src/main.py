@@ -119,8 +119,9 @@ def application(config: Config) -> FastAPI:
             if updated:
                 await run_cpu(lambda: _write_topology_cache(cache_path, current))
             state.fl_mode = topology.fl_mode
+            if topology.fl_servers is not None:
+                _LOGGER.info("Loaded %d eligible FL servers from topology", len(topology.fl_servers))
             grpc_client = GrpcClient(config)
-            await grpc_client.set_server_address(topology.fl_server_addr)
             try:
                 sync_lock = asyncio.Lock()
 
@@ -148,10 +149,16 @@ def application(config: Config) -> FastAPI:
                             inference.set_topology(graph)
                             training.set_topology(graph)
                             state.latest_predictions = []
-                        if await grpc_client.set_server_address(graph.fl_server_addr):
+                        old_primary = (previous.fl_servers or [None])[0]
+                        new_primary = (graph.fl_servers or [None])[0]
+                        if old_primary != new_primary:
                             state.global_model_version = ""
                         await run_cpu(lambda: _write_topology_cache(cache_path, latest))
                         current = latest
+                        if graph.fl_servers is not None and graph.fl_servers != previous.fl_servers:
+                            _LOGGER.info(
+                                "Topology updated with %d eligible FL servers", len(graph.fl_servers)
+                            )
 
                 async def poll_training() -> None:
                     try:
@@ -161,13 +168,33 @@ def application(config: Config) -> FastAPI:
                         if state.fl_mode != "PRIVATE":
                             return
                     async with state.topology_lock:
-                        if state.fl_mode == "PRIVATE" or grpc_client.has_target:
+                        if state.fl_mode == "PRIVATE":
                             await training.run_once()
+                            return
+                        graph = current.topology
+                        if not graph.fl_servers:
+                            await grpc_client.set_server_address(None, use_config=False)
+                            _LOGGER.debug("No eligible FL servers in topology, skipping FL sync")
+                            return
+                        for index, server in enumerate(graph.fl_servers):
+                            try:
+                                _LOGGER.debug(
+                                    "Contacting FL server %s at %s", server.id, server.grpc_addr
+                                )
+                                await grpc_client.set_server_address(server.grpc_addr, use_config=False)
+                                await training.run_federated(
+                                    server_id=server.id, publish_model=index == 0,
+                                )
+                            except Exception:
+                                _LOGGER.exception(
+                                    "FL sync failed for server %s at %s", server.id, server.grpc_addr
+                                )
 
                 trigger = asyncio.Event()
 
                 async def notify_aggregator() -> None:
                     trigger.set()
+                    await poll_training()
 
                 scheduler = AsyncIOScheduler(timezone=zone)
                 scheduler.add_job(

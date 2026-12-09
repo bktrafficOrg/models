@@ -24,7 +24,7 @@ python -m edge_agent.src.main
 
 `Dockerfile` dùng Python 3.10 slim. Cả Docker và pip dùng wheel PyTorch `+cpu` từ index chính thức. Python 3.10 dùng PyTorch 2.13.0 CPU, còn Python 3.11 trở lên dùng 2.15.0 CPU khi có wheel cho nền tảng.
 
-Các biến môi trường viết hoa ghi đè các trường YAML cùng tên. `EDGE_CONFIG_PATH` chọn đường dẫn tệp YAML tùy chọn. NestJS có thể cung cấp địa chỉ gRPC qua topology khi đặt `FL_SERVER_ADDR`. Địa chỉ được lưu cùng topology để dùng khi mất kết nối. `GRPC_FL_SERVER` trong môi trường ghim địa chỉ, còn `grpc_fl_server` trong YAML là giá trị dự phòng. Khi chưa có địa chỉ gRPC, agent vẫn tiếp nhận dữ liệu và chờ địa chỉ trước khi tham gia FL. SQLite mặc định dùng `/app/data/local_traffic.db`.
+Các biến môi trường viết hoa ghi đè các trường YAML cùng tên. `EDGE_CONFIG_PATH` chọn đường dẫn tệp YAML tùy chọn. Quản trị viên đặt địa chỉ gRPC và chính sách truy cập trong tab **Kết nối và quyền truy cập** của từng máy chủ FL. Agent lưu danh sách `fl_servers` từ topology để dùng khi mất kết nối và tiếp tục tiếp nhận dữ liệu khi danh sách trống. SQLite mặc định dùng `/app/data/local_traffic.db`.
 
 Edge Agent gọi `GET /agents/:id/nodes` định kỳ để đọc chế độ FL và duy trì tín hiệu kết nối. Chu kỳ `metadata_sync_seconds` mặc định là 30 giây và được giới hạn ở 30 giây để duy trì tín hiệu kết nối trong Console. Control Plane mặc định báo mất kết nối sau 5 phút kể từ lần liên lạc hợp lệ gần nhất.
 
