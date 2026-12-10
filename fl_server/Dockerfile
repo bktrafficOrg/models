@@ -6,7 +6,7 @@ ENV PATH="/opt/venv/bin:${PATH}" \
 
 COPY requirements.txt .
 RUN python -m venv /opt/venv \
-    && grep -E '^torch([<>=!~]|$)' requirements.txt > /tmp/torch-requirements.txt || true \
+    && sed -n -E '/^torch([<>=!~]|$)/p' requirements.txt > /tmp/torch-requirements.txt \
     && if [ -s /tmp/torch-requirements.txt ]; then \
          pip install --no-cache-dir --no-compile \
            --index-url https://download.pytorch.org/whl/cpu \
