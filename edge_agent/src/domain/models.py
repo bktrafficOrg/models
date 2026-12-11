@@ -90,7 +90,7 @@ class Config(BaseModel):
 
     agent_id: NonBlank
     agent_api_key: SecretStr
-    nestjs_base_url: AnyHttpUrl
+    nestjs_base_url: AnyHttpUrl = AnyHttpUrl("https://api.bktraffic.online")
     nestjs_auth: Literal["x-api-key", "bearer"] = "x-api-key"
     predictions_path: str = "/nodes/submissions"
     grpc_fl_server: Annotated[str, StringConstraints(strip_whitespace=True)] = ""
@@ -152,7 +152,7 @@ class Config(BaseModel):
             if field.upper() in os.environ:
                 raw[field] = os.environ[field.upper()]
 
-        required = ("agent_id", "agent_api_key", "nestjs_base_url")
+        required = ("agent_id", "agent_api_key")
         missing = [
             field.upper() for field in required
             if raw.get(field) is None or (isinstance(raw[field], str) and not raw[field].strip())

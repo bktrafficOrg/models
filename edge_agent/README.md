@@ -4,7 +4,7 @@ Edge Agent nhận quan sát từ camera qua loopback, lưu SQLite, chuẩn hóa 
 
 ## Chạy
 
-Đặt `AGENT_ID`, `AGENT_API_KEY` và `NESTJS_BASE_URL` (hoặc `BACKEND_URL`) trong môi trường hoặc cung cấp các giá trị tương ứng trong tệp tùy chọn `config/settings.yaml`. Nếu server dùng chế độ `MANUAL`, admin cần cấp quyền cho agent trên server đó. HTTP và gRPC dùng cùng ID và khóa API. Agent bỏ qua `grpc_agent_id`, `grpc_token` và các biến môi trường tương ứng trong cấu hình cũ.
+Đặt `AGENT_ID` và `AGENT_API_KEY` trong môi trường hoặc cung cấp các giá trị tương ứng trong tệp tùy chọn `config/settings.yaml`. Agent mặc định gọi `https://api.bktraffic.online`. Đặt `NESTJS_BASE_URL` (hoặc `BACKEND_URL`) hay `nestjs_base_url` trong YAML để dùng một backend khác. Nếu server dùng chế độ `MANUAL`, admin cần cấp quyền cho agent trên server đó. HTTP và gRPC dùng cùng ID và khóa API. Agent bỏ qua `grpc_agent_id`, `grpc_token` và các biến môi trường tương ứng trong cấu hình cũ.
 
 Agent tải topology v1 khi khởi động qua `GET /api/agents/me/topology` với khóa API. Agent lưu `topology_cache.json` bên cạnh `local_traffic.db` và dùng bản lưu khi Control Plane tạm thời gián đoạn. Lần chạy đầu cần kết nối được Control Plane để tạo cache. Sau đó Agent kiểm tra ETag mỗi 5 phút và đồng bộ lại SQLite khi dữ liệu thay đổi. Dữ liệu đã ghi giữ liên kết với UUID của node khi chỉ số thay đổi.
 

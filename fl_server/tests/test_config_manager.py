@@ -252,12 +252,13 @@ def test_loads_environment_without_yaml(
     ):
         monkeypatch.delenv(name, raising=False)
 
-    with pytest.raises(ValueError, match="FL_SERVER_ID, FL_SERVICE_CREDENTIALS, CONTROL_PLANE_URL"):
+    with pytest.raises(ValueError, match=r"FL_SERVER_ID, FL_SERVICE_CREDENTIALS$"):
         LocalConfig.from_env_and_optional_yaml()
 
     alias_id = uuid4()
     monkeypatch.setenv("SERVER_ID", str(alias_id))
     monkeypatch.setenv("FL_SERVER_API_KEY", "alias-token")
+    assert LocalConfig.from_env_and_optional_yaml().control_plane_url == "https://api.bktraffic.online"
     monkeypatch.setenv("BACKEND_URL", "http://backend.example/")
     config = LocalConfig.from_env_and_optional_yaml()
     assert config.server_id == alias_id

@@ -165,10 +165,11 @@ def test_configuration_boots_without_yaml(tmp_path: Path, monkeypatch: pytest.Mo
         monkeypatch.delenv(field.upper(), raising=False)
     monkeypatch.delenv("BACKEND_URL", raising=False)
     missing = tmp_path / "settings.yaml"
-    with pytest.raises(ValueError, match="AGENT_ID, AGENT_API_KEY, NESTJS_BASE_URL"):
+    with pytest.raises(ValueError, match=r"AGENT_ID, AGENT_API_KEY$"):
         Config.load(missing)
     monkeypatch.setenv("AGENT_ID", "agent")
     monkeypatch.setenv("AGENT_API_KEY", "test-only")
+    assert str(Config.load(missing).nestjs_base_url) == "https://api.bktraffic.online/"
     monkeypatch.setenv("BACKEND_URL", "https://control.example")
     config = Config.load(missing)
     assert str(config.nestjs_base_url) == "https://control.example/"

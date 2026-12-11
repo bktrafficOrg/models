@@ -84,6 +84,7 @@ class LocalConfig:
             "CONTROL_PLANE_URL": setting(
                 "control_plane_url", "CONTROL_PLANE_URL", "NESTJS_BASE_URL",
                 "BACKEND_URL", "FL_CONTROL_PLANE_URL",
+                default="https://api.bktraffic.online",
             ),
         }
         missing = [
