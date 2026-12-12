@@ -4,9 +4,10 @@ import asyncio
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from types import FrameType
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -33,13 +34,15 @@ _LOGGER = logging.getLogger(__name__)
 _LOCAL_TRAINING_JOB_ID = "local_training_cron"
 
 
-async def _periodic(name: str, action: Callable[[], Awaitable[None]], interval: int) -> None:
+async def _periodic(
+    name: str, action: Callable[[], Awaitable[None]], interval: int | Callable[[], float],
+) -> None:
     while True:
         try:
             await action()
         except Exception:
             _LOGGER.exception("%s failed", name)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(interval() if callable(interval) else interval)
 
 
 async def _aggregate_on_signal(job: AggregatorJob, trigger: asyncio.Event) -> None:
@@ -80,19 +83,32 @@ def _write_topology_cache(path: Path, cache: TopologyCache) -> None:
 
 
 async def _startup_topology(
-    http: HttpClient, cached: TopologyCache | None
-) -> tuple[TopologyCache, bool]:
-    try:
-        latest = await http.pull_topology(cached.etag if cached else None)
-    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-        if isinstance(exc, httpx.HTTPStatusError):
-            status = exc.response.status_code
-            if status not in (408, 429) and status < 500:
-                raise
-        if cached is None:
-            raise RuntimeError("Could not fetch topology and no usable topology cache exists") from exc
-        _LOGGER.warning("Control plane unavailable. Using cached topology.")
-        return cached, False
+    http: HttpClient, cached: TopologyCache | None, stopping: asyncio.Event,
+) -> tuple[TopologyCache, bool] | None:
+    while not stopping.is_set():
+        try:
+            await http.get_metadata()
+            latest = await http.pull_topology(cached.etag if cached else None)
+            break
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                status = exc.response.status_code
+                if status == 409:
+                    if cached is not None:
+                        return cached, False
+                    try:
+                        await asyncio.wait_for(stopping.wait(), timeout=http.metadata_retry_delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                if status not in (408, 429) and status < 500:
+                    raise
+            if cached is None:
+                raise RuntimeError("Could not fetch topology and no usable topology cache exists") from exc
+            _LOGGER.warning("Control plane unavailable. Using cached topology.")
+            return cached, False
+    else:
+        return None
     if latest is not None:
         return latest, True
     if cached is None:
@@ -100,7 +116,7 @@ async def _startup_topology(
     return cached, False
 
 
-def application(config: Config) -> FastAPI:
+def application(config: Config, *, stopping: asyncio.Event | None = None) -> FastAPI:
     zone = ZoneInfo(config.timezone)
     provider = SQLiteProvider(
         config.db_path, zone=zone, raw_retention_days=config.raw_retention_days,
@@ -112,10 +128,15 @@ def application(config: Config) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        async with provider, httpx.AsyncClient() as session:
+        async with provider, httpx.AsyncClient() as session, AsyncExitStack() as cleanup:
             http = HttpClient(config, session)
+            cleanup.push_async_callback(http.release)
             cached = await run_cpu(lambda: _read_topology_cache(cache_path, config))
-            current, updated = await _startup_topology(http, cached)
+            initial = await _startup_topology(http, cached, stopping or asyncio.Event())
+            if initial is None:
+                yield
+                return
+            current, updated = initial
             topology = current.topology
             await provider.apply_topology(topology, topology.metadata())
             if updated:
@@ -209,6 +230,8 @@ def application(config: Config) -> FastAPI:
                             )
 
                 async def poll_training() -> None:
+                    if http.metadata_retry_delay > 0:
+                        return
                     async with state.topology_lock:
                         try:
                             await refresh_metadata()
@@ -253,12 +276,18 @@ def application(config: Config) -> FastAPI:
                     await asyncio.sleep(config.topology_poll_interval_sec)
                     await _periodic("topology sync", poll_topology, config.topology_poll_interval_sec)
 
+                def metadata_interval() -> float:
+                    if http.metadata_retry_delay > 0:
+                        return http.metadata_retry_delay
+                    lease_interval = http.lease_ttl / 3 if http.lease_ttl else MAX_METADATA_SYNC_SECONDS
+                    return min(config.metadata_sync_seconds, MAX_METADATA_SYNC_SECONDS, lease_interval)
+
                 workers = [
                     asyncio.create_task(watch_topology()),
                     asyncio.create_task(commands.run()),
                     asyncio.create_task(_periodic(
                         "metadata sync", refresh_metadata,
-                        min(config.metadata_sync_seconds, MAX_METADATA_SYNC_SECONDS),
+                        metadata_interval,
                     )),
                     asyncio.create_task(_aggregate_on_signal(aggregator, trigger)),
                     asyncio.create_task(inference.run()),
@@ -279,6 +308,20 @@ def application(config: Config) -> FastAPI:
     return create_app(provider, lifespan=lifespan, predictions=lambda: state.latest_predictions)
 
 
+class EdgeAgentServer(uvicorn.Server):
+    def __init__(self, config: Config) -> None:
+        self.stopping = asyncio.Event()
+        super().__init__(uvicorn.Config(
+            application(config, stopping=self.stopping),
+            host=config.local_ingest_host, port=config.local_ingest_port,
+        ))
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        # Uvicorn registers this handler for SIGINT and SIGTERM.
+        self.stopping.set()
+        super().handle_exit(sig, frame)
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
@@ -286,7 +329,7 @@ def main() -> None:
     settings = Path(os.environ.get("EDGE_CONFIG_PATH", PROJECT_ROOT / "config/settings.yaml"))
     config = Config.load(settings)
     torch.set_num_threads(config.torch_threads)
-    uvicorn.run(application(config), host=config.local_ingest_host, port=config.local_ingest_port)
+    EdgeAgentServer(config).run()
 
 
 if __name__ == "__main__":

@@ -34,7 +34,8 @@ from .proto import fl_service_pb2_grpc as bindings
 _LOGGER = logging.getLogger(__name__)
 _MAX_MESSAGE_LENGTH = 10 * 1024 * 1024
 _INVALID_CREDENTIALS = "Invalid agent credentials"
-_AUTH_HEADERS = frozenset((AUTH_METADATA_KEY, AGENT_ID_METADATA_KEY))
+_INSTANCE_ID_HEADER = "x-instance-id"
+_AUTH_HEADERS = frozenset((AUTH_METADATA_KEY, AGENT_ID_METADATA_KEY, _INSTANCE_ID_HEADER))
 
 _Request = messages.StatusRequest | messages.DownloadRequest | messages.LocalUpdateRequest
 _Response = TypeVar(
@@ -120,16 +121,20 @@ class FederatedServiceServicer(bindings.FederatedServiceServicer):
                 headers[name] = value
 
         authorization = headers.get(AUTH_METADATA_KEY)
+        instance_id = headers.get(_INSTANCE_ID_HEADER)
         prefix_length = len(BEARER_PREFIX)
         if (
             not agent_id
             or headers.get(AGENT_ID_METADATA_KEY) != agent_id
             or not isinstance(authorization, str)
+            or not isinstance(instance_id, str)
+            or not instance_id.strip()
+            or len(instance_id) > 128
             or authorization[:prefix_length].casefold() != BEARER_PREFIX.casefold()
             or len(authorization) == prefix_length
         ):
             raise AuthError(_INVALID_CREDENTIALS)
-        self._control_plane.verify_agent(agent_id, authorization[prefix_length:])
+        self._control_plane.verify_agent(agent_id, authorization[prefix_length:], instance_id)
 
     def _dispatch(
         self,

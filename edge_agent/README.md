@@ -28,6 +28,8 @@ Các biến môi trường viết hoa ghi đè các trường YAML cùng tên. `
 
 Edge Agent gọi `GET /api/agents/me/metadata` định kỳ để đọc chế độ FL và duy trì tín hiệu kết nối. Chu kỳ `metadata_sync_seconds` mặc định là 30 giây và được giới hạn ở 30 giây để duy trì tín hiệu kết nối trong Console. Control Plane mặc định báo mất kết nối sau 5 phút kể từ lần liên lạc hợp lệ gần nhất.
 
+Mỗi tiến trình tạo một UUID cho `x-instance-id`. Lượt đọc metadata đầu tiên nhận lease Redis, mặc định 90 giây theo `AGENT_LEASE_TTL_SECONDS` trên BKTraffic Service. Khi gặp `409 AGENT_LEASE_CONFLICT`, Agent tạm dừng gửi quan sát và dự báo, chờ 60 giây rồi thử đồng bộ metadata lại. Khi nhận SIGTERM hoặc SIGINT, Agent yêu cầu giải phóng lease trước khi thoát. Nếu tiến trình dừng đột ngột, Redis giải phóng lease khi hết hạn.
+
 ## Biến môi trường huấn luyện cục bộ
 
 | Biến môi trường | Trường YAML | Mặc định | Mô tả |

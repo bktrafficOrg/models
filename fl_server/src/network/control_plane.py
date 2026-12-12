@@ -24,18 +24,21 @@ class ControlPlaneClient:
         session.headers["Accept"] = "application/json"
         return session
 
-    def verify_agent(self, agent_id: str, api_key: str) -> None:
+    def verify_agent(self, agent_id: str, api_key: str, instance_id: str) -> None:
         """Check the agent key and its current grant with NestJS."""
         try:
             with self.session() as session:
                 response = session.post(
                     self.url("agents/verify"),
                     json={"apiKey": api_key},
+                    headers={"x-instance-id": instance_id},
                     timeout=REQUEST_TIMEOUT,
                     allow_redirects=False,
                 )
-            if response.status_code == 401:
+            if response.status_code in (400, 401):
                 raise AuthError("Invalid agent credentials")
+            if response.status_code == 409:
+                raise AgentAccessDeniedError("AGENT_LEASE_CONFLICT: Instance does not own the Agent lease")
             if response.status_code == 403:
                 try:
                     denial = response.json()

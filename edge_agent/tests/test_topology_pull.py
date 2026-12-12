@@ -31,6 +31,8 @@ async def test_topology_pull_revalidates_updates_and_restarts_offline(
     version = 1
     offline = False
     validators: list[str | None] = []
+    releases: list[str] = []
+    instance_ids: set[str] = set()
 
     def node(node_id: str, speed: int) -> dict[str, object]:
         return {
@@ -42,8 +44,14 @@ async def test_topology_pull_revalidates_updates_and_restarts_offline(
 
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.headers["x-schema-version"] == "v1"
+        instance_ids.add(request.headers["x-instance-id"])
         if offline:
             raise httpx.ConnectError("offline", request=request)
+        if request.url.path == "/api/agents/me/release":
+            assert request.method == "POST"
+            assert request.headers["x-api-key"] == "test-key"
+            releases.append(request.headers["x-instance-id"])
+            return httpx.Response(204)
         if request.url.path != "/api/agents/me/topology":
             return httpx.Response(200, json={"flMode": "PRIVATE", "nodes": []})
         assert request.headers["x-api-key"] == "test-key"
@@ -89,6 +97,9 @@ async def test_topology_pull_revalidates_updates_and_restarts_offline(
             version = 2
             await wait_for(lambda: json.loads(cache.read_bytes())["etag"] == '"v2"')
             assert await ingest(client) == 0.25
+
+    assert len(instance_ids) == 1
+    assert releases == list(instance_ids)
 
     with closing(sqlite3.connect(config.db_path)) as db:
         observations = db.execute(

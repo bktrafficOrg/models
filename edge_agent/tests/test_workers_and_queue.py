@@ -8,7 +8,7 @@ import pytest
 import socket
 import torch
 
-from edge_agent.src.core.constants import BUCKET
+from edge_agent.src.core.constants import BUCKET, INSTANCE_ID
 from edge_agent.src.core.interfaces import BasePredictor, TrafficFrame
 from edge_agent.src.core.runtime_state import RuntimeState
 from edge_agent.src.domain.models import Config, PredictionRecord, Topology
@@ -51,6 +51,7 @@ async def test_grpc_uses_nestjs_credentials_with_legacy_settings(
     assert stub.GetRoundStatus.call_args.kwargs["metadata"] == (
         ("authorization", "Bearer nestjs-key"),
         ("x-agent-id", "nestjs-agent"),
+        ("x-instance-id", INSTANCE_ID),
     )
 
 

@@ -14,6 +14,7 @@ from torch import Tensor
 
 from ..core.constants import (
     FEATURE_COLUMNS,
+    INSTANCE_ID,
     MAX_GRPC_BYTES,
     SCHEMA_VERSION,
     SCHEMA_VERSION_METADATA_KEY,
@@ -46,6 +47,7 @@ class GrpcClient:
         self._metadata = (
             ("authorization", f"Bearer {config.agent_api_key.get_secret_value()}"),
             ("x-agent-id", self._agent_id),
+            ("x-instance-id", INSTANCE_ID),
         )
         self._timeout = config.request_timeout_seconds
         self._config = config
