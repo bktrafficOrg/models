@@ -33,6 +33,6 @@ class AggregatorJob:
             observations = await self._provider.aggregate_bucket(bucket)
             self._state.publish_bucket(bucket)
             await self._provider.clean_old_records(now)
-        if observations and self._http is not None and self._state.fl_mode == "PUBLIC":
+        if observations and self._http is not None and self._state.node_data_sharing_enabled:
             await self._http.send_observations(observations)
         return bucket

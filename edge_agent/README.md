@@ -74,6 +74,6 @@ docker compose -f edge_agent/compose.yaml config --quiet
 
 ## Chế độ tham gia FL
 
-Control plane trả `flMode` cùng metadata node. Edge kiểm tra chế độ trước mỗi lượt FL. `PUBLIC` đồng bộ mô hình khi server cho phép. `PRIVATE` tiếp tục nhận dữ liệu, tạo bucket và chạy dự báo ngay trên thiết bị. Có thể đọc dự báo mới nhất qua `GET /internal/predictions` trên địa chỉ loopback. Agent vẫn đọc metadata từ NestJS để chuẩn hóa tốc độ.
+Control plane trả `flMode` và `shareNodeData` cùng metadata node. Edge Agent ở chế độ `PUBLIC` đồng bộ mô hình khi FL Server cho phép. Ở chế độ `PRIVATE`, Agent bỏ qua các lượt FL. Khi bật `shareNodeData`, Agent gửi tốc độ quan sát và dự báo lên BKTraffic ở cả hai chế độ. Agent vẫn đọc metadata từ NestJS để chuẩn hóa tốc độ, tạo bucket và chạy dự báo cục bộ. Có thể đọc dự báo mới nhất qua `GET /internal/predictions` trên địa chỉ loopback.
 
 Edge Agent chạy huấn luyện cục bộ theo cron độc lập với gRPC ở cả hai chế độ `PUBLIC` và `PRIVATE`. SQLite giữ checkpoint và mốc huấn luyện qua các lần khởi động. Agent chỉ thay mô hình cục bộ khi nhận được bản global mới hơn bản gốc. Có thể dùng `local_model_path` để nạp PyTorch state dict ban đầu trước khi có checkpoint.

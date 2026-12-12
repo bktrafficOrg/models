@@ -70,9 +70,13 @@ async def test_aggregator_closes_due_bucket_and_queue_retains_latest() -> None:
 
 
 @pytest.mark.asyncio
-async def test_inference_excludes_past_forecasts_and_skips_locked_model() -> None:
+@pytest.mark.parametrize(("mode", "share_node_data"), [("PUBLIC", None), ("PRIVATE", True)])
+async def test_inference_excludes_past_forecasts_and_skips_locked_model(
+    mode: str, share_node_data: bool | None,
+) -> None:
     state = RuntimeState()
-    state.fl_mode = "PUBLIC"
+    state.fl_mode = mode
+    state.share_node_data = share_node_data
     state.model_version = "fl-r0001"
     topology = Topology(nodes={0: "one", 1: "two"}, edge_index=([0], [1]))
     provider = AsyncMock()
@@ -97,7 +101,8 @@ async def test_inference_excludes_past_forecasts_and_skips_locked_model() -> Non
     assert all(record.timestamp > now and record.generated_at == now for record in records)
     assert all(record.free_flow_version == 3 for record in records)
     http.send_predictions.assert_awaited_once_with(records)
-    state.fl_mode = "PRIVATE"
+    state.fl_mode = "PUBLIC"
+    state.share_node_data = False
     http.send_predictions.reset_mock()
     assert await job.run_once(BUCKET_TIME) == records
     assert state.latest_predictions == records
@@ -290,12 +295,13 @@ async def test_http_metadata_uses_configured_endpoint(base_url: str) -> None:
         assert request.url.raw_path == b"/api/agents/me/metadata"
         assert request.headers["x-api-key"] == "test-key"
         return httpx.Response(200, json={"flMode": "PRIVATE", "localTrainingEpochs": 7, "localTrainingCron": "15 4 * * *",
-            "futureField": True, "nodes": []})
+            "shareNodeData": True, "futureField": True, "nodes": []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
         metadata = await HttpClient(config, session).get_metadata()
 
     assert metadata.fl_mode == "PRIVATE"
+    assert metadata.share_node_data is True
     assert metadata.local_training_epochs == 7
     assert metadata.local_training_cron == "15 4 * * *"
     assert metadata.nodes == []
@@ -391,8 +397,15 @@ def test_grpc_ipv6_literal_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["PUBLIC", "PRIVATE"])
-async def test_observation_upload_is_independent_of_prediction(mode: str) -> None:
+@pytest.mark.parametrize(("mode", "share_node_data", "uploads"), [
+    ("PUBLIC", None, True),
+    ("PRIVATE", None, False),
+    ("PUBLIC", False, False),
+    ("PRIVATE", True, True),
+])
+async def test_observation_upload_follows_node_sharing(
+    mode: str, share_node_data: bool | None, uploads: bool,
+) -> None:
     import json
     from edge_agent.src.domain.models import ObservationRecord
 
@@ -403,6 +416,7 @@ async def test_observation_upload_is_independent_of_prediction(mode: str) -> Non
     ]
     state = RuntimeState()
     state.fl_mode = mode
+    state.share_node_data = share_node_data
     config = Config(agent_id="agent", agent_api_key="secret", nestjs_base_url="https://example.test")
     requests = []
 
@@ -413,7 +427,7 @@ async def test_observation_upload_is_independent_of_prediction(mode: str) -> Non
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as session:
         job = AggregatorJob(provider, state, HttpClient(config, session))
         assert await job.run_once(BUCKET_TIME + timedelta(minutes=1)) == BUCKET_TIME
-    if mode == "PRIVATE":
+    if not uploads:
         assert not requests
     else:
         request, = requests

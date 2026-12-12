@@ -21,6 +21,7 @@ from pydantic import (
     PositiveInt,
     PrivateAttr,
     SecretStr,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -211,6 +212,7 @@ class PulledMetadata(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     fl_mode: Literal["PUBLIC", "PRIVATE"] = Field(default="PUBLIC", alias="flMode")
+    share_node_data: StrictBool | None = Field(default=None, alias="shareNodeData")
     local_training_epochs: Annotated[int, Field(gt=0, strict=True)] | None = Field(
         default=None, alias="localTrainingEpochs"
     )
@@ -250,6 +252,7 @@ class PulledTopology(Topology):
         serialization_alias="flServerAddr",
     )
     fl_mode: Literal["PUBLIC", "PRIVATE"] = Field(alias="flMode")
+    share_node_data: StrictBool | None = Field(default=None, alias="shareNodeData")
     fl_servers: list[FlServerEndpoint] | None = None
     local_training_epochs: Annotated[int, Field(gt=0, strict=True)] | None = Field(
         default=None, alias="localTrainingEpochs"

@@ -142,6 +142,7 @@ def application(config: Config, *, stopping: asyncio.Event | None = None) -> Fas
             if updated:
                 await run_cpu(lambda: _write_topology_cache(cache_path, current))
             state.fl_mode = topology.fl_mode
+            state.share_node_data = topology.share_node_data
             if topology.fl_servers is not None:
                 _LOGGER.info("Loaded %d eligible FL servers from topology", len(topology.fl_servers))
             grpc_client = GrpcClient(config)
@@ -173,6 +174,7 @@ def application(config: Config, *, stopping: asyncio.Event | None = None) -> Fas
                     async with sync_lock:
                         metadata = await http.get_metadata()
                         state.fl_mode = metadata.fl_mode
+                        state.share_node_data = metadata.share_node_data
                         training.set_local_training_settings(
                             metadata.local_training or current.topology.local_training
                         )

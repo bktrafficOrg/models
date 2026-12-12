@@ -82,7 +82,7 @@ class InferenceJob:
                         freeFlowVersion=current.versions[index],
                     ))
         self._state.latest_predictions = records
-        if records and self._state.fl_mode == "PUBLIC":
+        if records and self._state.node_data_sharing_enabled:
             try:
                 await self._http.send_predictions(records)
             except httpx.HTTPStatusError as exc:
