@@ -43,6 +43,7 @@ RUN useradd --create-home --uid 1000 appuser \
 
 COPY --from=build --chown=appuser:appuser /opt/venv /opt/venv
 COPY --from=build --chown=appuser:appuser /build/fl_server/src ./fl_server/src
+COPY --chown=appuser:appuser assets/initial_model.pt ./fl_server/assets/initial_model.pt
 
 USER appuser
 

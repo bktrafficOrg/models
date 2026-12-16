@@ -6,12 +6,14 @@ import os
 import signal
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from pathlib import Path
 from types import FrameType
 
 from .core.constants import DEFAULT_GRPC_HOST
 from .domain.models import LocalConfig
 
 _LOGGER = logging.getLogger(__name__)
+_DEFAULT_SEED_PATH = Path(__file__).resolve().parents[1] / "assets" / "initial_model.pt"
 
 
 class _JsonLogFormatter(logging.Formatter):
@@ -59,7 +61,7 @@ def main() -> int:
             control_plane = ControlPlaneClient(config)
             registry = ModelRegistry(
                 config.checkpoint_dir / CHECKPOINT_SCHEMA,
-                initial_weights_path=os.environ.get("FL_INITIAL_WEIGHTS_PATH") or None,
+                initial_weights_path=os.environ.get("FL_INITIAL_WEIGHTS_PATH", str(_DEFAULT_SEED_PATH)) or None,
                 initial_scaler=(
                     float(os.environ.get("FL_SCALER_MEAN_KMH", "50")),
                     float(os.environ.get("FL_SCALER_STD_KMH", "20")),
