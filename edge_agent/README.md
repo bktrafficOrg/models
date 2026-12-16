@@ -35,7 +35,7 @@ Edge Agent khởi động với `x-instance-id` rỗng. Control Plane trả toke
 | Biến môi trường | Trường YAML | Mặc định | Mô tả |
 | --- | --- | --- | --- |
 | `LOCAL_TRAINING_EPOCHS` | `local_training_epochs` | `5` | Số epoch mỗi lượt huấn luyện theo lịch của agent. Dùng biến môi trường hoặc YAML khi Control Plane chưa cung cấp số epoch. Giá trị dự phòng `0` tắt huấn luyện cục bộ. |
-| `LOCAL_TRAINING_CRON` | `local_training_cron` | `0 3 * * *` | Cron 5 trường cho huấn luyện trên thiết bị. Mặc định chạy lúc 03:00 mỗi ngày theo `TIMEZONE`. Mỗi lượt chỉ huấn luyện khi có ít nhất 96 bucket 15 phút mới chứa quan sát thực kể từ lần huấn luyện cục bộ thành công gần nhất. |
+| `LOCAL_TRAINING_CRON` | `local_training_cron` | `0 3 * * *` | Cron 5 trường cho huấn luyện trên thiết bị. Mặc định chạy lúc 03:00 mỗi ngày theo `TIMEZONE`. Ngưỡng mặc định là 80 bucket 15 phút mới có quan sát thực kể từ lần huấn luyện cục bộ thành công gần nhất, tương đương 20 giờ dữ liệu. |
 
 Cron và số epoch có thể được cấu hình cạnh nhau trong phần **Local Training Settings** của từng Agent. Agent ưu tiên giá trị đồng bộ từ Control Plane, sau đó đến biến môi trường, YAML và giá trị mặc định. Agent tự đổi lịch khi nhận cấu hình mới.
 

@@ -13,3 +13,5 @@ Cấu hình camera gửi mẫu đến `POST /internal/traffic-data`. Dùng `conf
 SQLite V1 mặc định nằm tại `/app/data/local_traffic_lstm_v1.db`. Khi nâng cấp bản V1 đã dùng tên cũ, đặt `DB_PATH=/app/data/local_traffic.db` để tiếp tục dùng file V1 hiện có. Agent xác minh schema cũ trước khi ghi metadata và từ chối file của V2.
 
 Edge fit scaler local trên tốc độ đo thật của phần train khi tạo model mới. Một checkpoint đã có scaler tiếp tục dùng bộ thống kê đó khi tinh chỉnh. Forward-fill dùng tối đa ba bucket từ lần đo thật cuối.
+
+Với lịch huấn luyện cục bộ, ngưỡng mặc định là 240 bucket 5 phút mới có quan sát thực trong tập train, tương đương 20 giờ dữ liệu.

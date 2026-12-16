@@ -182,7 +182,7 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
             BUCKET_TIME + index * BUCKET, torch.full((1, 3), 0.5),
             torch.tensor([True]), torch.tensor([True]), (1,), torch.tensor([40.0]),
         )
-        for index in range(96)
+        for index in range(80)
     ]
     state = RuntimeState()
     state.fl_mode = "PRIVATE"
@@ -204,7 +204,7 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
     assert state.model is not None
     completed = http.report_local_training_metrics.await_args.args[0]
     assert completed["status"] == "completed"
-    assert completed["samplesCount"] == 96
+    assert completed["samplesCount"] == 80
     assert completed["epochs"] == 1
     assert completed["baseModelVersion"] == "scratch"
     assert 0 <= completed["mae"] <= completed["rmse"]

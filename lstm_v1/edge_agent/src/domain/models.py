@@ -201,7 +201,7 @@ class LocalTrainingSettings(BaseModel):
         default=True, alias="enforceMinBuckets"
     )
     min_training_buckets: Annotated[int, Field(ge=1, le=10000, strict=True)] = Field(
-        default=96, alias="minTrainingBuckets"
+        default=240, alias="minTrainingBuckets"
     )
 
 
