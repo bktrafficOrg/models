@@ -1,0 +1,38 @@
+services:
+  edge-agent:
+    build: .
+    network_mode: host
+    environment:
+      - EDGE_CONFIG_PATH=${EDGE_CONFIG_PATH:-/app/config/settings.yaml}
+      - AGENT_ID
+      - AGENT_API_KEY
+      - NESTJS_BASE_URL
+      - BACKEND_URL
+      - NESTJS_AUTH
+      - PREDICTIONS_PATH
+      - GRPC_TLS
+      - LOCAL_MODEL_PATH
+      - LOCAL_TRAINING_EPOCHS
+      - LOCAL_TRAINING_CRON
+      - TOPOLOGY_POLL_INTERVAL_SEC
+      - LOCAL_INGEST_HOST
+      - LOCAL_INGEST_PORT
+      - DB_PATH
+      - TIMEZONE
+      - METADATA_SYNC_SECONDS
+      - TRAINING_POLL_SECONDS
+      - RAW_RETENTION_DAYS
+      - AGGREGATE_RETENTION_DAYS
+      - REQUEST_TIMEOUT_SECONDS
+      - HTTP_RETRIES
+      - TORCH_THREADS
+      - CONFIDENCE
+      - DRIFT_MAE_KMH
+      - DRIFT_MIN_SAMPLES
+      - GRPC_FL_SERVER
+      - GRPC_PREFER_IPV6
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+    restart: unless-stopped
+    stop_grace_period: 30s
