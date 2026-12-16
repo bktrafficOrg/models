@@ -2,32 +2,35 @@
 
 import asyncio
 import logging
-from time import monotonic
 from urllib.parse import quote
 
 import httpx
 
-from ..core.constants import INSTANCE_ID, LEASE_RETRY_SECONDS, MAX_PREDICTION_BATCH, SCHEMA_VERSION
+from ..core.constants import MAX_PREDICTION_BATCH, SCHEMA_VERSION
 from ..domain.models import Config, ObservationRecord, PulledMetadata, PredictionRecord, PulledTopology, TopologyCache
+
+from .lease import LeaseState
 
 _LOGGER = logging.getLogger(__name__)
 
 
+class LeaseConflict(httpx.HTTPStatusError):
+    """The Control Plane rejected the lease presented by this request."""
+
+
 class HttpClient:
-    def __init__(self, config: Config, session: httpx.AsyncClient) -> None:
+    def __init__(self, config: Config, session: httpx.AsyncClient, lease: LeaseState | None = None) -> None:
         self._config = config
         self._session = session
         secret = config.agent_api_key.get_secret_value()
-        self._headers = {"x-api-key": secret, "x-instance-id": INSTANCE_ID}
+        self._headers = {"x-api-key": secret}
+        self.lease = lease if lease is not None else LeaseState()
         if config.nestjs_auth == "bearer":
             self._headers["authorization"] = f"Bearer {secret}"
-        self._lease_conflict: httpx.Response | None = None
-        self._metadata_retry_at = 0.0
-        self.lease_ttl: int | None = None
 
     @property
     def metadata_retry_delay(self) -> float:
-        return max(0.0, self._metadata_retry_at - monotonic())
+        return self.lease.retry_delay
 
     async def pull_topology(self, etag: str | None = None) -> TopologyCache | None:
         headers: dict[str, str] = {}
@@ -52,27 +55,17 @@ class HttpClient:
         )
 
     async def get_metadata(self) -> PulledMetadata:
-        if self._lease_conflict is not None and self.metadata_retry_delay > 0:
-            self._lease_conflict.raise_for_status()
-        try:
-            response = await self._request("GET", "/api/agents/me/metadata")
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 404:
-                raise
-            path = f"/agents/{quote(self._config.agent_id, safe='')}/nodes"
-            response = await self._request("GET", path)
-        else:
-            if response.status_code == 200:
-                self._lease_conflict = None
-                self._metadata_retry_at = 0.0
-                ttl = response.headers.get("x-agent-lease-ttl-seconds", "")
-                self.lease_ttl = int(ttl) if ttl.isascii() and ttl.isdecimal() and len(ttl) <= 16 else None
-        finally:
-            if self._lease_conflict is not None:
-                self._metadata_retry_at = monotonic() + LEASE_RETRY_SECONDS
+        response = await self._request("GET", "/api/agents/me/metadata")
+        token = response.headers.get("x-lease-token", "")
+        if not token or not token.strip() or len(token) > 128:
+            raise ValueError("Control plane metadata response is missing a valid lease token")
+        ttl = response.headers.get("x-agent-lease-ttl-seconds", "")
+        self.lease.update(token, int(ttl) if ttl.isascii() and ttl.isdecimal() and len(ttl) <= 16 else None)
         return PulledMetadata.model_validate(response.json())
 
     async def release(self) -> None:
+        if not self.lease.token:
+            return
         try:
             await asyncio.wait_for(self._request("POST", "/api/agents/me/release"), timeout=3)
         except (httpx.HTTPError, asyncio.TimeoutError):
@@ -96,7 +89,7 @@ class HttpClient:
 
     async def send_observations(self, records: list[ObservationRecord]) -> None:
         for offset in range(0, len(records), MAX_PREDICTION_BATCH):
-            if self._lease_conflict is not None:
+            if not self.lease.token:
                 return
             batch = records[offset : offset + MAX_PREDICTION_BATCH]
             await self._request(
@@ -106,7 +99,7 @@ class HttpClient:
 
     async def send_predictions(self, records: list[PredictionRecord]) -> None:
         for offset in range(0, len(records), MAX_PREDICTION_BATCH):
-            if self._lease_conflict is not None:
+            if not self.lease.token:
                 return
             batch = records[offset : offset + MAX_PREDICTION_BATCH]
             await self._request(
@@ -119,8 +112,16 @@ class HttpClient:
         headers: dict[str, str] | None = None, allow_not_modified: bool = False
     ) -> httpx.Response:
         url = str(self._config.nestjs_base_url).rstrip("/") + path
-        request_headers = {**(headers or {}), **self._headers, "x-schema-version": SCHEMA_VERSION}
         for attempt in range(self._config.http_retries + 1):
+            if self.metadata_retry_delay > 0:
+                raise httpx.RequestError("Waiting for the Agent lease retry interval")
+            token = self.lease.token
+            if not token and path != "/api/agents/me/metadata":
+                raise httpx.RequestError("Agent lease is unavailable")
+            request_headers = {
+                **(headers or {}), **self._headers, "x-schema-version": SCHEMA_VERSION,
+                "x-instance-id": token,
+            }
             try:
                 response = await self._session.request(
                     method, url, headers=request_headers, json=body,
@@ -132,13 +133,14 @@ class HttpClient:
                 return response
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
-                if status == 409 and self._lease_conflict is None:
-                    self._lease_conflict = exc.response
-                    self._metadata_retry_at = monotonic() + LEASE_RETRY_SECONDS
-                    _LOGGER.warning(
-                        "Agent API key is held by another active instance or our lease has expired. "
-                        "Pausing uploads until metadata sync succeeds."
-                    )
+                if status == 409:
+                    try:
+                        error = exc.response.json()
+                    except ValueError:
+                        error = None
+                    if isinstance(error, dict) and error.get("code") == "AGENT_LEASE_CONFLICT":
+                        self.lease.reject(token, exc.response.headers.get("retry-after", ""))
+                        raise LeaseConflict(str(exc), request=exc.request, response=exc.response) from exc
                 if attempt == self._config.http_retries or not (status in (408, 429) or status >= 500):
                     raise
             except httpx.TransportError:

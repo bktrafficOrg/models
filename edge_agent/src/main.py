@@ -23,7 +23,7 @@ from .core.constants import MAX_METADATA_SYNC_SECONDS
 from .core.runtime_state import RuntimeState, run_cpu
 from .domain.models import PROJECT_ROOT, Config, TopologyCache
 from .network.grpc_client import GrpcClient
-from .network.http_client import HttpClient
+from .network.http_client import HttpClient, LeaseConflict
 from .providers.sqlite_provider import SQLiteProvider
 from .workers.aggregator_job import AggregatorJob
 from .workers.command_job import CommandJob
@@ -93,7 +93,7 @@ async def _startup_topology(
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             if isinstance(exc, httpx.HTTPStatusError):
                 status = exc.response.status_code
-                if status == 409:
+                if isinstance(exc, LeaseConflict):
                     if cached is not None:
                         return cached, False
                     try:
@@ -145,7 +145,7 @@ def application(config: Config, *, stopping: asyncio.Event | None = None) -> Fas
             state.share_node_data = topology.share_node_data
             if topology.fl_servers is not None:
                 _LOGGER.info("Loaded %d eligible FL servers from topology", len(topology.fl_servers))
-            grpc_client = GrpcClient(config)
+            grpc_client = GrpcClient(config, http.lease)
             try:
                 sync_lock = asyncio.Lock()
                 scheduler = AsyncIOScheduler(timezone=zone)
@@ -240,7 +240,7 @@ def application(config: Config, *, stopping: asyncio.Event | None = None) -> Fas
                         except (httpx.HTTPError, ValueError) as exc:
                             _LOGGER.warning("FL policy refresh failed: %s", type(exc).__name__)
                             return
-                        if state.fl_mode == "PRIVATE":
+                        if not http.lease.token or state.fl_mode == "PRIVATE":
                             return
 
                         graph = current.topology
@@ -281,16 +281,32 @@ def application(config: Config, *, stopping: asyncio.Event | None = None) -> Fas
                 def metadata_interval() -> float:
                     if http.metadata_retry_delay > 0:
                         return http.metadata_retry_delay
-                    lease_interval = http.lease_ttl / 3 if http.lease_ttl else MAX_METADATA_SYNC_SECONDS
+                    lease_interval = http.lease.ttl / 3 if http.lease.ttl else MAX_METADATA_SYNC_SECONDS
                     return min(config.metadata_sync_seconds, MAX_METADATA_SYNC_SECONDS, lease_interval)
+
+                async def watch_metadata() -> None:
+                    stop = stopping or asyncio.Event()
+                    while not stop.is_set():
+                        http.lease.retry_requested.clear()
+                        if http.metadata_retry_delay <= 0:
+                            try:
+                                await refresh_metadata()
+                            except (httpx.HTTPError, ValueError) as exc:
+                                _LOGGER.warning("Metadata sync failed: %s", type(exc).__name__)
+                        delay = metadata_interval()
+                        wake = asyncio.create_task(http.lease.retry_requested.wait())
+                        stopped = asyncio.create_task(stop.wait())
+                        try:
+                            await asyncio.wait((wake, stopped), timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            wake.cancel()
+                            stopped.cancel()
+                            await asyncio.gather(wake, stopped, return_exceptions=True)
 
                 workers = [
                     asyncio.create_task(watch_topology()),
                     asyncio.create_task(commands.run()),
-                    asyncio.create_task(_periodic(
-                        "metadata sync", refresh_metadata,
-                        metadata_interval,
-                    )),
+                    asyncio.create_task(watch_metadata()),
                     asyncio.create_task(_aggregate_on_signal(aggregator, trigger)),
                     asyncio.create_task(inference.run()),
                     asyncio.create_task(_periodic(

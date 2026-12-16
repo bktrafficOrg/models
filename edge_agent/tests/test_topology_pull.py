@@ -53,7 +53,7 @@ async def test_topology_pull_revalidates_updates_and_restarts_offline(
             releases.append(request.headers["x-instance-id"])
             return httpx.Response(204)
         if request.url.path != "/api/agents/me/topology":
-            return httpx.Response(200, json={"flMode": "PRIVATE", "nodes": []})
+            return httpx.Response(200, headers={"x-lease-token": "token"}, json={"flMode": "PRIVATE", "nodes": []})
         assert request.headers["x-api-key"] == "test-key"
         validator = request.headers.get("if-none-match")
         validators.append(validator)
@@ -98,8 +98,8 @@ async def test_topology_pull_revalidates_updates_and_restarts_offline(
             await wait_for(lambda: json.loads(cache.read_bytes())["etag"] == '"v2"')
             assert await ingest(client) == 0.25
 
-    assert len(instance_ids) == 1
-    assert releases == list(instance_ids)
+    assert instance_ids == {"", "token"}
+    assert releases == ["token"]
 
     with closing(sqlite3.connect(config.db_path)) as db:
         observations = db.execute(
@@ -140,7 +140,7 @@ async def test_fl_server_polling_continues_after_failure_and_applies_removals(
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path != "/api/agents/me/topology":
-            return httpx.Response(metadata_status, json={
+            return httpx.Response(metadata_status, headers={"x-lease-token": "token"}, json={
                 "flMode": "PUBLIC", "localTrainingEpochs": remote_epochs,
                 "localTrainingCron": remote_cron, "nodes": [],
                 **({} if auto_local_train_enabled is None else {

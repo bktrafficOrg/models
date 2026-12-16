@@ -6,6 +6,7 @@ on:
       - 'releases/*'
     paths:
       - 'fl_server/**'
+      - 'lstm_v1/fl_server/**'
       - '.github/workflows/publish-fl-server.yml'
 
 permissions:
@@ -15,6 +16,14 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: v1
+            context: ./lstm_v1/fl_server
+          - model: v2
+            context: ./fl_server
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -36,16 +45,17 @@ jobs:
           images: ghcr.io/bktrafficorg/bktraffic-server
           flavor: latest=false
           tags: |
-            type=match,pattern=^releases/(.+)$,group=1,value=${{ github.ref_name }}
-            type=raw,value=latest
-            type=sha,format=long
+            type=match,pattern=^releases/(.+)$,group=1,value=${{ github.ref_name }},prefix=${{ matrix.model }}-
+            type=raw,value=${{ matrix.model }}
+            type=raw,value=latest,enable=${{ matrix.model == 'v2' }}
+            type=sha,format=long,prefix=${{ matrix.model }}-sha-
 
       - name: Build and push image
         uses: docker/build-push-action@v5
         with:
-          context: ./fl_server
+          context: ${{ matrix.context }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=fl-server
-          cache-to: type=gha,mode=max,scope=fl-server
+          cache-from: type=gha,scope=fl-server-${{ matrix.model }}
+          cache-to: type=gha,mode=max,scope=fl-server-${{ matrix.model }}

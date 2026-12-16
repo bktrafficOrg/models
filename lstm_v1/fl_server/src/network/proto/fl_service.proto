@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package bktraffic.fl.v1;
+
+// Set authorization to the agent's Bearer token and x-agent-id to request.agent_id.
+service FederatedService {
+  rpc GetRoundStatus(StatusRequest) returns (StatusResponse);
+  rpc DownloadGlobalModel(DownloadRequest) returns (GlobalModelResponse);
+  rpc UploadLocalUpdate(LocalUpdateRequest) returns (UploadResponse);
+  rpc DownloadCandidate(DownloadRequest) returns (GlobalModelResponse);
+  rpc ReportCandidateEvaluation(EvaluationRequest) returns (UploadResponse);
+}
+
+message StatusRequest {
+  string round_id = 1;
+  string agent_id = 2;
+  string current_model_version = 3;
+}
+
+message StatusResponse {
+  string round_id = 1;
+  // One of IDLE, COLLECTING, AGGREGATING, EVALUATING, or COMMITTED.
+  string state = 2;
+  int32 min_clients = 3;
+  int32 collected_clients = 4;
+  // Unix timestamp in seconds.
+  int64 deadline_unix = 5;
+  string message = 6;
+  bool training_active = 7;
+  string target_model_version = 8;
+  // Unix timestamp in milliseconds. Zero when no round is open.
+  int64 deadline_unix_ms = 9;
+  // Available to accepted participants while the candidate awaits evaluation.
+  string candidate_hash = 10;
+  int64 evaluation_deadline_unix_ms = 11;
+  bool update_accepted = 12;
+  // Last closed five-minute bucket at round opening. Hold out this bucket and
+  // the preceding 23 buckets. Zero when no round is open.
+  int64 validation_end_unix_ms = 13;
+}
+
+message DownloadRequest {
+  string round_id = 1;
+  string agent_id = 2;
+}
+
+message GlobalModelResponse {
+  string round_id = 1;
+  bytes model_weights = 2;
+  string model_hash = 3;
+  // Unix timestamp in seconds.
+  int64 created_at_unix = 4;
+  string model_version = 5;
+  double proximal_mu = 6;
+  double learning_rate = 7;
+  int32 local_epochs = 8;
+  int32 batch_size = 9;
+}
+
+message LocalUpdateRequest {
+  string round_id = 1;
+  string agent_id = 2;
+  bytes model_weights = 3;
+  int32 num_samples = 4;
+  float local_loss = 5;
+  string update_hash = 6;
+  optional float baseline_loss = 7;
+  string base_model_version = 8;
+  string base_model_hash = 9;
+  int64 round_deadline_unix_ms = 10;
+  int64 validation_end_unix_ms = 11;
+}
+
+message UploadResponse {
+  bool accepted = 1;
+  string message = 2;
+  string round_id = 3;
+}
+
+message EvaluationRequest {
+  string round_id = 1;
+  string agent_id = 2;
+  string candidate_hash = 3;
+  int64 round_deadline_unix_ms = 4;
+  // Mean masked Huber on the same local holdout in the round base's z-score units.
+  optional double val_loss = 5;
+  optional double current_loss = 6;
+  optional double persistence_loss = 7;
+  uint32 observed_count = 8;
+  int64 validation_end_unix_ms = 9;
+}

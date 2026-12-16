@@ -35,6 +35,31 @@ async def test_named_topology_reopens_legacy_sqlite(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["traffic_agg_5m", "lstm-v1", "other-model"])
+async def test_v2_rejects_v1_database_before_changing_schema(tmp_path: Path, marker: str) -> None:
+    from lstm_v1.edge_agent.src.providers.sqlite_provider import SQLiteProvider as V1SQLiteProvider
+
+    path = tmp_path / "v1.db"
+    async with V1SQLiteProvider(path, zone=ZoneInfo("UTC")):
+        pass
+    async with aiosqlite.connect(path) as db:
+        if marker == "traffic_agg_5m":
+            await db.execute("DROP TABLE traffic_database_metadata")
+        else:
+            await db.execute("DROP TABLE traffic_agg_5m")
+            await db.execute("UPDATE traffic_database_metadata SET model_id = ? WHERE id = 1", (marker,))
+        await db.commit()
+        before = [row async for row in db.iterdump()]
+
+    with pytest.raises(ValueError, match=f"{marker}.*gcn-lstm-v2"):
+        async with SQLiteProvider(path, zone=ZoneInfo("UTC")):
+            pytest.fail("V2 opened an incompatible SQLite volume")
+
+    async with aiosqlite.connect(path) as db:
+        assert [row async for row in db.iterdump()] == before
+
+
+@pytest.mark.asyncio
 async def test_training_log_migrates_and_deduplicates_rounds_per_server(tmp_path: Path) -> None:
     path = tmp_path / "traffic.db"
     async with aiosqlite.connect(path) as connection:

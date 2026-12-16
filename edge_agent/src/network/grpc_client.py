@@ -1,12 +1,13 @@
 """Async FL Server transport and CPU checkpoint validation."""
 
+from collections.abc import Awaitable, Callable
 from hashlib import sha256
 from hmac import compare_digest
 from io import BytesIO
 import ipaddress
 import os
 import socket
-from typing import Any
+from typing import Any, TypeVar
 
 import grpc
 import torch
@@ -14,14 +15,16 @@ from torch import Tensor
 
 from ..core.constants import (
     FEATURE_COLUMNS,
-    INSTANCE_ID,
     MAX_GRPC_BYTES,
     SCHEMA_VERSION,
     SCHEMA_VERSION_METADATA_KEY,
 )
 from ..domain.models import Config, GlobalModel
+from .lease import LeaseState
 from .proto import fl_service_pb2 as pb
 from .proto.fl_service_pb2_grpc import FederatedServiceStub
+
+_Response = TypeVar("_Response")
 
 
 class SchemaVersionInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
@@ -42,12 +45,12 @@ class SchemaVersionInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
 
 
 class GrpcClient:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, lease: LeaseState | None = None) -> None:
         self._agent_id = config.agent_id
+        self.lease = lease if lease is not None else LeaseState()
         self._metadata = (
             ("authorization", f"Bearer {config.agent_api_key.get_secret_value()}"),
             ("x-agent-id", self._agent_id),
-            ("x-instance-id", INSTANCE_ID),
         )
         self._timeout = config.request_timeout_seconds
         self._config = config
@@ -150,16 +153,33 @@ class GrpcClient:
             await self._channel.close()
             self._channel = None
 
+    async def _call(
+        self,
+        rpc: Callable[..., Awaitable[_Response]],
+        request: pb.StatusRequest | pb.DownloadRequest | pb.LocalUpdateRequest,
+    ) -> _Response:
+        token = self.lease.token
+        if not token:
+            raise RuntimeError("Agent lease is unavailable")
+        try:
+            return await rpc(request, metadata=(*self._metadata, ("x-instance-id", token)), timeout=self._timeout)
+        except grpc.RpcError as exc:
+            if exc.code() == grpc.StatusCode.PERMISSION_DENIED and (
+                exc.details() or ""
+            ).startswith("AGENT_LEASE_CONFLICT:"):
+                self.lease.reject(token)
+            raise
+
     async def get_round_status(self, current_model_version: str) -> pb.StatusResponse:
-        return await self._stub().GetRoundStatus(
+        return await self._call(
+            self._stub().GetRoundStatus,
             pb.StatusRequest(agent_id=self._agent_id, current_model_version=current_model_version),
-            metadata=self._metadata, timeout=self._timeout,
         )
 
     async def download(self, round_id: int = 0) -> GlobalModel:
-        response = await self._stub().DownloadGlobalModel(
+        response = await self._call(
+            self._stub().DownloadGlobalModel,
             pb.DownloadRequest(agent_id=self._agent_id, round_id=str(round_id)),
-            metadata=self._metadata, timeout=self._timeout,
         )
         if not compare_digest(sha256(response.model_weights).hexdigest(), response.model_hash):
             raise ValueError("Global checkpoint hash mismatch")
@@ -176,13 +196,13 @@ class GrpcClient:
         self, round_id: int, payload: bytes, num_samples: int, train_loss: float,
         baseline_loss: float
     ) -> pb.UploadResponse:
-        return await self._stub().UploadLocalUpdate(
+        return await self._call(
+            self._stub().UploadLocalUpdate,
             pb.LocalUpdateRequest(
                 agent_id=self._agent_id, round_id=str(round_id), model_weights=payload,
                 num_samples=num_samples, local_loss=train_loss, baseline_loss=baseline_loss,
                 update_hash=sha256(payload).hexdigest(),
             ),
-            metadata=self._metadata, timeout=self._timeout,
         )
 
 

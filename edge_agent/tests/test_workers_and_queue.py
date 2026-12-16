@@ -8,7 +8,7 @@ import pytest
 import socket
 import torch
 
-from edge_agent.src.core.constants import BUCKET, INSTANCE_ID
+from edge_agent.src.core.constants import BUCKET
 from edge_agent.src.core.interfaces import BasePredictor, TrafficFrame
 from edge_agent.src.core.runtime_state import RuntimeState
 from edge_agent.src.domain.models import Config, PredictionRecord, Topology
@@ -41,7 +41,10 @@ async def test_grpc_uses_nestjs_credentials_with_legacy_settings(
     stub = AsyncMock()
     monkeypatch.setattr(grpc_client, "FederatedServiceStub", lambda _channel: stub)
     client = grpc_client.GrpcClient(Config.load(path))
+    client.lease.update("first-token", 90)
     try:
+        await client.get_round_status("fl-r0001")
+        client.lease.update("latest-token", 90)
         await client.get_round_status("fl-r0001")
     finally:
         await client.close()
@@ -51,7 +54,7 @@ async def test_grpc_uses_nestjs_credentials_with_legacy_settings(
     assert stub.GetRoundStatus.call_args.kwargs["metadata"] == (
         ("authorization", "Bearer nestjs-key"),
         ("x-agent-id", "nestjs-agent"),
-        ("x-instance-id", INSTANCE_ID),
+        ("x-instance-id", "latest-token"),
     )
 
 
@@ -124,7 +127,9 @@ async def test_http_batches_and_retries_identical_payload(monkeypatch: pytest.Mo
         generatedAt=BUCKET_TIME, modelVersion="fl-r0001", freeFlowVersion=1,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as session:
-        await HttpClient(config, session).send_predictions([record] * 101)
+        client = HttpClient(config, session)
+        client.lease.update("token", 90)
+        await client.send_predictions([record] * 101)
     assert len(requests) == 3
     assert requests[0].content == requests[1].content
     assert requests[2].content.count(b'"nodeId"') == 1
@@ -294,7 +299,7 @@ async def test_http_metadata_uses_configured_endpoint(base_url: str) -> None:
         assert request.url == httpx.URL(base_url + "/api/agents/me/metadata")
         assert request.url.raw_path == b"/api/agents/me/metadata"
         assert request.headers["x-api-key"] == "test-key"
-        return httpx.Response(200, json={"flMode": "PRIVATE", "localTrainingEpochs": 7, "localTrainingCron": "15 4 * * *",
+        return httpx.Response(200, headers={"x-lease-token": "token"}, json={"flMode": "PRIVATE", "localTrainingEpochs": 7, "localTrainingCron": "15 4 * * *",
             "shareNodeData": True, "futureField": True, "nodes": []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
@@ -326,7 +331,9 @@ async def test_http_reports_local_training_to_authenticated_agent() -> None:
         return httpx.Response(204)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
-        await HttpClient(config, session).report_local_training_metrics(report)
+        client = HttpClient(config, session)
+        client.lease.update("token", 90)
+        await client.report_local_training_metrics(report)
 
 
 def test_grpc_443_resolves_ipv4_and_uses_tls_sni(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,7 +432,9 @@ async def test_observation_upload_follows_node_sharing(
         return httpx.Response(204)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as session:
-        job = AggregatorJob(provider, state, HttpClient(config, session))
+        client = HttpClient(config, session)
+        client.lease.update("token", 90)
+        job = AggregatorJob(provider, state, client)
         assert await job.run_once(BUCKET_TIME + timedelta(minutes=1)) == BUCKET_TIME
     if not uploads:
         assert not requests

@@ -100,6 +100,7 @@ class SQLiteProvider(BaseDataProvider):
         self._connection = await aiosqlite.connect(self._path, timeout=5)
         self._connection.row_factory = aiosqlite.Row
         try:
+            await self._verify_database_model()
             await self._connection.executescript(
                 "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
                 + _SCHEMA + _TRAINING_LOG_SCHEMA
@@ -112,6 +113,23 @@ class SQLiteProvider(BaseDataProvider):
             self._connection = None
             raise
         return self
+
+    async def _verify_database_model(self) -> None:
+        db = self._db
+        tables = {row[0] for row in await self._rows(db, """
+            SELECT name FROM sqlite_schema WHERE type = 'table'
+              AND name IN ('traffic_agg_5m', 'traffic_database_metadata')
+        """)}
+        if "traffic_agg_5m" in tables:
+            raise ValueError(f"{self._path}: contains lstm-v1 data (traffic_agg_5m); expected gcn-lstm-v2")
+        if "traffic_database_metadata" in tables:
+            try:
+                rows = await self._rows(db, "SELECT model_id FROM traffic_database_metadata WHERE id = 1")
+            except aiosqlite.OperationalError as exc:
+                raise ValueError(f"{self._path}: invalid SQLite model metadata; expected gcn-lstm-v2") from exc
+            model_id = rows[0][0] if rows else None
+            if model_id != "gcn-lstm-v2":
+                raise ValueError(f"{self._path}: database model is {model_id!r}; expected gcn-lstm-v2")
 
     async def __aexit__(self, *_: object) -> None:
         async with self._lock:

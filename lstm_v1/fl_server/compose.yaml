@@ -1,0 +1,20 @@
+services:
+  fl-server:
+    build: .
+    network_mode: host
+    environment:
+      - FL_GRPC_PORT=${FL_GRPC_PORT:-50051}
+      - FL_SERVER_ID
+      - FL_CONTROL_PLANE_URL
+      - FL_SERVICE_CREDENTIALS
+      - FL_CHECKPOINTS_DIR
+      - FL_INITIAL_WEIGHTS_PATH
+      - FL_SCALER_MEAN_KMH
+      - FL_SCALER_STD_KMH
+      - FL_FALLBACK_CONFIG_PATH
+    volumes:
+      - ./checkpoints:/app/checkpoints
+      - ./config:/app/config:ro
+    restart: unless-stopped
+    mem_limit: 512m
+    stop_grace_period: 45s
