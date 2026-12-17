@@ -448,7 +448,7 @@ class SQLiteProvider(BaseDataProvider):
         async with self._lock:
             return bool(await self._rows(
                 self._db, "SELECT 1 FROM training_log "
-                "WHERE server_id = ? AND round_id = ? AND deadline_unix_ms = ?",
+                "WHERE server_id = ? AND round_id = ? AND deadline_unix_ms = ? AND accepted = 1",
                 (server_id, round_id, deadline_ms),
             ))
 
@@ -462,7 +462,11 @@ class SQLiteProvider(BaseDataProvider):
                     server_id, round_id, deadline_unix_ms, model_version, num_samples, train_loss,
                     baseline_loss, accepted, created_at
                 ) VALUES (?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(server_id,round_id,deadline_unix_ms) DO NOTHING
+                ON CONFLICT(server_id,round_id,deadline_unix_ms) DO UPDATE SET
+                    model_version=excluded.model_version, num_samples=excluded.num_samples,
+                    train_loss=excluded.train_loss, baseline_loss=excluded.baseline_loss,
+                    accepted=excluded.accepted, created_at=excluded.created_at
+                WHERE training_log.accepted = 0
             """, (server_id, round_id, deadline_ms, model_version, num_samples, train_loss,
                   baseline_loss, int(accepted), _utc_text(utc_now())))
 

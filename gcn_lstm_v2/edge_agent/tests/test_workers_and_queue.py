@@ -233,6 +233,55 @@ async def test_private_training_builds_a_local_model_without_grpc() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["not invited", "closed on download", "rejected update"])
+async def test_cohort_skip_and_rejected_upload_wait_for_next_poll(scenario, monkeypatch) -> None:
+    import grpc
+
+    from edge_agent.src.domain.models import GlobalModel
+    from edge_agent.src.network.proto.fl_service_pb2 import StatusResponse, UploadResponse
+    from edge_agent.src.workers import training_job
+
+    provider, transport, http = AsyncMock(), AsyncMock(), AsyncMock()
+    provider.has_submission.return_value = False
+    provider.load_frames.return_value = [
+        TrafficFrame(
+            BUCKET_TIME + index * BUCKET, torch.full((1, 3), 0.5),
+            torch.tensor([True]), torch.tensor([True]), (1,), torch.tensor([40.0]),
+        )
+        for index in range(10)
+    ]
+    transport.get_round_status.return_value = StatusResponse(
+        round_id="1", state="COLLECTING", training_active=scenario != "not invited",
+        target_model_version="fl-r0001", deadline_unix_ms=int((BUCKET_TIME + BUCKET).timestamp() * 1_000),
+    )
+    transport.download.return_value = GlobalModel(
+        weights=b"base", model_version="fl-r0000", proximal_mu=0, learning_rate=0.01,
+        local_epochs=1, batch_size=16,
+    )
+    if scenario == "closed on download":
+        transport.download.side_effect = grpc.aio.AioRpcError(
+            grpc.StatusCode.FAILED_PRECONDITION, (), (), "Agent is not selected for this round",
+        )
+    transport.upload.return_value = UploadResponse(accepted=False, message="Loss exceeds threshold")
+    monkeypatch.setattr(training_job, "utc_now", lambda: BUCKET_TIME)
+    monkeypatch.setattr(training_job, "_train", lambda *_: (Mock(), b"update", training_job.Evaluation(2, 1, 1, 1)))
+    state = RuntimeState()
+    state.fl_mode = "PUBLIC"
+    config = Config(agent_id="agent", agent_api_key="key", nestjs_base_url="http://localhost")
+    job = training_job.TrainingJob(
+        provider, state, Topology(nodes={0: "one"}, edge_index=([], [])), transport, config, http=http,
+    )
+
+    await job.run_federated()
+    assert transport.download.await_count == int(scenario != "not invited")
+    assert transport.upload.await_count == int(scenario == "rejected update")
+    if scenario == "rejected update":
+        assert provider.log_training.await_args.args[-1] is False
+    else:
+        provider.log_training.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_idle_public_poll_preserves_local_model_until_new_global_checkpoint() -> None:
     from edge_agent.src.domain.models import GlobalModel
     from edge_agent.src.models.architecture import LightweightTrafficLSTM

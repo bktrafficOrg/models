@@ -450,7 +450,13 @@ class TrainingJob:
         if not active and self._validated_global == (server_id, status.target_model_version, frames[-1].bucket_time):
             return False
 
-        checkpoint = await self._grpc.download(round_id)
+        try:
+            checkpoint = await self._grpc.download(round_id)
+        except grpc.RpcError as exc:
+            if not active or exc.code() != grpc.StatusCode.FAILED_PRECONDITION:
+                raise
+            _LOGGER.debug("Round %d is no longer available: %s", round_id, exc.details())
+            return False
         base_hash = sha256(checkpoint.weights).hexdigest()
         if self._state.fl_mode != "PUBLIC" or topology is not self._topology:
             return False

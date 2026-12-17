@@ -24,10 +24,11 @@ from ..network.proto.fl_service_pb2 import (
     UploadResponse,
 )
 from ..storage import ModelRegistry
+from .cohort import CohortConfig, CohortSelection
 
 _LOGGER = logging.getLogger(__name__)
-_EXCLUDED_MESSAGE = "Update received but excluded by quality gate"
 _ROUND_JOB_ID = "open-round"
+_COHORT_SKIP_MESSAGE = "Agent is not selected for this round"
 
 
 class Heartbeat(TypedDict):
@@ -42,14 +43,22 @@ class Heartbeat(TypedDict):
 @dataclass(slots=True)
 class _ActiveRound:
     round_id: int
+    cohort_round: int
+    opened_monotonic: float
     deadline_unix_ms: int
     deadline_monotonic: float
     base_weights: dict[str, Tensor]
     config: RemoteConfig
     engine: FedProxEngine
+    eligible_agents: frozenset[str]
+    selected_cohort: frozenset[str] | None
+    update_durations: dict[str, float] = field(default_factory=dict)
     submitted_agents: set[str] = field(default_factory=set)
     valid_updates: list[tuple[ClientUpdate, dict[str, Tensor]]] = field(default_factory=list)
     timer: threading.Timer | None = None
+
+    def admits(self, agent_id: str) -> bool:
+        return self.selected_cohort is None or agent_id in self.selected_cohort
 
 
 class RoundManager:
@@ -74,6 +83,14 @@ class RoundManager:
 
         self._registry.initialize_if_empty()
         self._current_round, self._model_version, _ = self._registry.get_latest_weights_bytes()
+        self._cohort = CohortSelection(
+            CohortConfig.from_env(), self._registry.checkpoints_dir / "cohort_history.json",
+        )
+
+    def record_agent_seen(self, agent_id: str) -> None:
+        """Record contact after gRPC has confirmed that the agent may join this server."""
+        with self._lock:
+            self._cohort.record_seen(agent_id, time.time())
 
     def offer_config(self, config: RemoteConfig) -> None:
         """Apply a configuration while idle or hold it until the active round ends."""
@@ -208,14 +225,23 @@ class RoundManager:
             round_id, version, payload = self._registry.get_latest_weights_bytes()
             base_weights = self._registry.deserialize_weights(payload)
             self._current_round, self._model_version = round_id, version
-            timeout = config.round.round_timeout_sec
+            opened_at_ms = time.time_ns() // 1_000_000
+            opened_monotonic = time.monotonic()
+            cohort_round = self._cohort.next_round(round_id)
+            eligible, quarantined_count = self._cohort.eligible_agents(opened_at_ms / 1_000, cohort_round)
+            selected = self._cohort.select(eligible, config.round.max_clients)
+            timeout_ms = round(self._cohort.deadline_seconds(selected, config.round.round_timeout_sec) * 1_000)
             active = _ActiveRound(
                 round_id=round_id + 1,
-                deadline_unix_ms=time.time_ns() // 1_000_000 + timeout * 1_000,
-                deadline_monotonic=time.monotonic() + timeout,
+                cohort_round=cohort_round,
+                opened_monotonic=opened_monotonic,
+                deadline_unix_ms=opened_at_ms + timeout_ms,
+                deadline_monotonic=opened_monotonic + timeout_ms / 1_000,
                 base_weights=base_weights,
                 config=config,
                 engine=FedProxEngine(config.quality_gate),
+                eligible_agents=eligible,
+                selected_cohort=selected,
             )
             active.timer = threading.Timer(
                 max(0.0, active.deadline_monotonic - time.monotonic()),
@@ -228,12 +254,16 @@ class RoundManager:
             try:
                 active.timer.start()
             except RuntimeError:
-                self._reset_round()
+                self._reset_round(record_cohort=False)
                 raise
 
+            invited = eligible if selected is None else selected
             _LOGGER.info(
-                "Opened round from model %s with config version %d",
-                version, config.version, extra={"round_id": active.round_id},
+                "Opened round from model %s with config version %d, current_round=%d, effective_deadline_sec=%g, "
+                "eligible_count=%d, quarantined_count=%d, cohort_size=%d, selected_cohort=%s%s",
+                version, config.version, cohort_round, timeout_ms / 1_000, len(eligible), quarantined_count,
+                len(invited), sorted(invited), " (open admission)" if selected is None else "",
+                extra={"round_id": active.round_id},
             )
             return active.round_id
 
@@ -243,11 +273,14 @@ class RoundManager:
             active = self._active_round
             config = active.config if active is not None else self._current_config
             deadline_ms = active.deadline_unix_ms if active is not None else 0
-            collecting = active is not None and self._accepting_updates(active)
+            admitted = active is None or active.admits(agent_id)
+            collecting = active is not None and admitted and self._accepting_updates(active)
             round_id = active.round_id if active is not None else self._current_round
             target_version = self._model_version if active is None else f"fl-r{round_id:04d}"
             message = ""
-            if collecting and active is not None and agent_id in active.submitted_agents:
+            if not admitted:
+                message = _COHORT_SKIP_MESSAGE
+            elif collecting and active is not None and agent_id in active.submitted_agents:
                 message = "An update from this agent has already been received"
             elif current_model_version and current_model_version != self._model_version:
                 message = "Download the current global model"
@@ -275,6 +308,8 @@ class RoundManager:
             active_id = active.round_id if active is not None else None
             if requested_round_id not in (0, round_id, active_id):
                 raise RoundNotFoundError(f"No downloadable model for round {requested_round_id}")
+            if active is not None and requested_round_id == active_id and not active.admits(agent_id):
+                raise RoundClosedError(_COHORT_SKIP_MESSAGE)
 
         _LOGGER.debug(
             "Serving model %s", version, extra={"round_id": round_id, "agent_id": agent_id}
@@ -308,6 +343,8 @@ class RoundManager:
                 return UploadResponse(
                     round_id=round_id, message="Update does not match active round"
                 )
+            if not active.admits(request.agent_id):
+                return UploadResponse(round_id=round_id, message=_COHORT_SKIP_MESSAGE)
             agent_id = request.agent_id
             if not agent_id.strip():
                 return UploadResponse(round_id=round_id, message="Agent ID is required")
@@ -342,11 +379,13 @@ class RoundManager:
                     reason,
                     extra={"round_id": active.round_id, "agent_id": agent_id},
                 )
-                return UploadResponse(accepted=True, round_id=round_id, message=_EXCLUDED_MESSAGE)
+                active.submitted_agents.discard(agent_id)
+                return UploadResponse(accepted=False, round_id=round_id, message=reason)
             if not self._accepting_updates(active):
                 return UploadResponse(round_id=round_id, message="Round is closed")
 
             active.valid_updates.append((update, weights))
+            active.update_durations[agent_id] = time.monotonic() - active.opened_monotonic
             should_aggregate = len(active.valid_updates) >= active.config.round.max_clients
             if should_aggregate:
                 self._begin_aggregation(active)
@@ -422,9 +461,13 @@ class RoundManager:
                 finally:
                     self._aggregation_done.set()
 
-    def _reset_round(self) -> None:
+    def _reset_round(self, *, record_cohort: bool = True) -> None:
         active = self._active_round
         if active is not None:
+            if record_cohort:
+                self._cohort.finish_round(
+                    active.cohort_round, active.eligible_agents, active.selected_cohort, active.update_durations,
+                )
             self.last_round_id = active.round_id
             self.last_valid_count = len(active.valid_updates)
             self.last_round_state = (

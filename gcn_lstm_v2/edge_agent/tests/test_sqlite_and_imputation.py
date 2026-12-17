@@ -83,6 +83,8 @@ async def test_training_log_migrates_and_deduplicates_rounds_per_server(tmp_path
         assert await provider.has_submission(7, 123)
         for server_id in ("first", "second"):
             assert not await provider.has_submission(7, 123, server_id=server_id)
+            await provider.log_training(7, 123, "rejected", 10, 1.5, 1.0, False, server_id=server_id)
+            assert not await provider.has_submission(7, 123, server_id=server_id)
             await provider.log_training(7, 123, "model", 10, 0.5, 1.0, True, server_id=server_id)
             await provider.log_training(7, 123, "duplicate", 10, 0.5, 1.0, True, server_id=server_id)
             assert await provider.has_submission(7, 123, server_id=server_id)

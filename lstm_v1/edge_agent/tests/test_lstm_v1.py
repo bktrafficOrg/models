@@ -403,6 +403,37 @@ async def test_federated_round_holds_out_the_same_buckets_across_unequal_agent_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("was_selected", [False, True])
+async def test_federated_worker_waits_for_next_round_when_cohort_excludes_agent(was_selected):
+    import grpc
+
+    from edge_agent.src.domain.models import Config
+    from edge_agent.src.network.proto.fl_service_pb2 import StatusResponse
+    from edge_agent.src.workers.training_job import TrainingJob
+
+    now = datetime.now(timezone.utc)
+    provider, transport = AsyncMock(), AsyncMock()
+    provider.has_submission.return_value = False
+    provider.load_frames.return_value = _frames(now - 24 * V1.bucket, [32] * 24)
+    transport.get_round_status.return_value = StatusResponse(
+        round_id="1", state="COLLECTING", training_active=was_selected,
+        deadline_unix_ms=int((now + V1.bucket).timestamp() * 1_000),
+        validation_end_unix_ms=int(now.timestamp() // 300 * 300_000),
+    )
+    transport.download.side_effect = grpc.aio.AioRpcError(
+        grpc.StatusCode.FAILED_PRECONDITION, (), (), "Agent is not selected for this round",
+    )
+    state = RuntimeState()
+    state.fl_mode = "PUBLIC"
+    config = Config(agent_id="agent", agent_api_key="key", nestjs_base_url="http://localhost")
+    topology = Topology(nodes={0: "road"}, edge_index=([], []))
+    job = TrainingJob(provider, state, topology, transport, config, http=AsyncMock())
+    assert not await job.run_federated()
+    assert transport.download.await_count == int(was_selected)
+    transport.upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_federated_evaluation_uses_frozen_holdout_and_reports_only_scalar_losses(monkeypatch):
     from edge_agent.src.domain.models import Config, GlobalModel
     from edge_agent.src.network.grpc_client import serialize_weights

@@ -164,6 +164,7 @@ class FederatedServiceServicer(bindings.FederatedServiceServicer):
         log_context = {"round_id": request.round_id or None, "agent_id": request.agent_id or None}
         try:
             self._authenticate(request.agent_id, context)
+            self._manager.record_agent_seen(request.agent_id)
             response = handle()
         except AuthError:
             code, details = grpc.StatusCode.UNAUTHENTICATED, _INVALID_CREDENTIALS

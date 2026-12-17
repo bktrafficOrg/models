@@ -323,13 +323,22 @@ class TrainingJob:
         windows = await run_cpu(lambda: training_windows(frames))
         if self._state.fl_mode != "PUBLIC":
             return False
-        if windows is None:
-            if publish_model and self._state.model is None:
-                await self._install(await self._grpc.download(round_id))
+        if windows is None and (not publish_model or self._state.model is not None):
             return False
 
-        checkpoint = await self._grpc.download(round_id)
+        try:
+            checkpoint = await self._grpc.download(round_id)
+        except grpc.RpcError as exc:
+            if exc.code() != grpc.StatusCode.FAILED_PRECONDITION:
+                raise
+            _LOGGER.debug("Round %d is no longer available: %s", round_id, exc.details())
+            return False
+
         if self._state.fl_mode != "PUBLIC":
+            return False
+        if windows is None:
+            if self._state.model is None:
+                await self._install(checkpoint)
             return False
         keep_local_prediction = publish_model and self._state.model_version == "local"
         if keep_local_prediction:

@@ -56,6 +56,8 @@ def local(tmp_path: Path) -> LocalConfig:
 @pytest.fixture
 def rounds(local: LocalConfig) -> Iterator[RoundManager]:
     manager = RoundManager(ModelRegistry(local.checkpoint_dir))
+    for agent in ("older-agent", "agent-a", "agent-b"):
+        manager.record_agent_seen(agent)
     manager.start_scheduler()
     try:
         yield manager
@@ -100,9 +102,12 @@ def test_etag_and_config_commit_follow_the_round_boundary(
             round_id="1", agent_id=agent_id, num_samples=2, local_loss=1,
             model_weights=checkpoint.model_weights, baseline_loss=baseline,
         )
-        assert rounds.submit_local_update(request).accepted
+        response = rounds.submit_local_update(request)
         if agent_id == "older-agent":
+            assert not response.accepted and "baseline_loss" in response.message
             assert rounds.heartbeat()["validClientsCount"] == 0
+        else:
+            assert response.accepted
         if agent_id == "agent-a":
             poller._send_heartbeat(session)
             assert session.post.call_args.kwargs["json"] == {

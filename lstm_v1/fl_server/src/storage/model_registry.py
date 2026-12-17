@@ -76,6 +76,10 @@ class ModelRegistry:
         self._initial_scaler = initial_scaler
         self._initial_weights_path = Path(initial_weights_path) if initial_weights_path is not None else None
 
+    @property
+    def checkpoints_dir(self) -> Path:
+        return self._checkpoints_dir
+
     def initialize_if_empty(self) -> None:
         """Create Round 0 without a registry, or restore the latest file from the committed snapshot."""
         with self._lock:
