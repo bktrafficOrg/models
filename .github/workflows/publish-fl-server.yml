@@ -5,7 +5,7 @@ on:
     branches:
       - 'releases/*'
     paths:
-      - 'fl_server/**'
+      - 'gcn_lstm_v2/fl_server/**'
       - 'lstm_v1/fl_server/**'
       - '.github/workflows/publish-fl-server.yml'
 
@@ -23,7 +23,7 @@ jobs:
           - model: v1
             context: ./lstm_v1/fl_server
           - model: v2
-            context: ./fl_server
+            context: ./gcn_lstm_v2/fl_server
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

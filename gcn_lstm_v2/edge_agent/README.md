@@ -8,7 +8,7 @@ Edge Agent nhận quan sát từ camera qua loopback, lưu SQLite, chuẩn hóa 
 
 Agent tải topology v1 khi khởi động qua `GET /api/agents/me/topology` với khóa API. Agent lưu `topology_cache.json` bên cạnh `local_traffic.db` và dùng bản lưu khi Control Plane tạm thời gián đoạn. Lần chạy đầu cần kết nối được Control Plane để tạo cache. Sau đó Agent kiểm tra ETag mỗi 5 phút và đồng bộ lại SQLite khi dữ liệu thay đổi. Dữ liệu đã ghi giữ liên kết với UUID của node khi chỉ số thay đổi.
 
-Từ thư mục gốc repo, chạy trên Linux:
+Từ thư mục `gcn_lstm_v2`, chạy trên Linux:
 
 ```bash
 docker compose -f edge_agent/compose.yaml up --build -d
@@ -63,7 +63,7 @@ Có thể gửi `node_id` thay cho `node_idx`. API trả 422 cho nút chưa có 
 
 ## Sinh bindings và kiểm thử
 
-Từ thư mục gốc repo:
+Từ thư mục `gcn_lstm_v2`:
 
 ```bash
 python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out=. edge_agent/src/network/proto/fl_service.proto

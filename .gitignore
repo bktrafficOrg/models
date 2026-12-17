@@ -24,7 +24,7 @@
 *.sqlite
 *.sqlite3
 *.pt
-!/fl_server/assets/initial_model.pt
+!/gcn_lstm_v2/fl_server/assets/initial_model.pt
 !/lstm_v1/fl_server/assets/initial_model.pt
 *.pth
 *.onnx

@@ -1,6 +1,6 @@
 # BKTraffic LSTM V1
 
-V1 dự báo 12 bước, mỗi bước 5 phút, cho agent quản lý một node. Thư mục này có mã nguồn, Dockerfile và Compose riêng cho Edge Agent và FL Server. V2 GCN + LSTM tiếp tục được build từ `edge_agent/` và `fl_server/` ở gốc repo.
+V1 dự báo 12 bước, mỗi bước 5 phút, cho agent quản lý một node. Thư mục này có mã nguồn, Dockerfile và Compose riêng cho Edge Agent và FL Server. V2 GCN + LSTM được build từ [`gcn_lstm_v2/edge_agent`](../gcn_lstm_v2/edge_agent) và [`gcn_lstm_v2/fl_server`](../gcn_lstm_v2/fl_server).
 
 | Thành phần | Build context V1 | Tag V1 | Tag V2 |
 | --- | --- | --- | --- |
