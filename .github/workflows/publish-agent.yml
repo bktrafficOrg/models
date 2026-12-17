@@ -5,10 +5,6 @@ on:
   push:
     branches:
       - 'releases/*'
-    paths:
-      - 'gcn_lstm_v2/edge_agent/**'
-      - 'lstm_v1/edge_agent/**'
-      - '.github/workflows/publish-agent.yml'
 
 permissions:
   contents: read

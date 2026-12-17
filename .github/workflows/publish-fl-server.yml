@@ -5,10 +5,6 @@ on:
   push:
     branches:
       - 'releases/*'
-    paths:
-      - 'gcn_lstm_v2/fl_server/**'
-      - 'lstm_v1/fl_server/**'
-      - '.github/workflows/publish-fl-server.yml'
 
 permissions:
   contents: read
