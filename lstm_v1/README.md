@@ -7,7 +7,7 @@ V1 dự báo 12 bước, mỗi bước 5 phút, cho agent quản lý một node.
 | Edge | `lstm_v1/edge_agent` | `ghcr.io/bktrafficorg/bktraffic-agent:v1` | `ghcr.io/bktrafficorg/bktraffic-agent:v2` |
 | FL Server | `lstm_v1/fl_server` | `ghcr.io/bktrafficorg/bktraffic-server:v1` | `ghcr.io/bktrafficorg/bktraffic-server:v2` |
 
-GitHub Actions đóng gói theo các nhánh `releases/*`. Ví dụ, `releases/v1.2.0` phát hành tag `v1-v1.2.0` và `v2-v1.2.0`. Tag `latest` trỏ đến V2 để các cấu hình đã triển khai tiếp tục dùng đúng kiến trúc.
+GitHub Actions đóng gói theo các nhánh `releases/*` hoặc khi chạy thủ công. Đặt tên nhánh theo dạng `releases/<minor>.<patch>`. Ví dụ, `releases/0.0` phát hành tag `v1.0.0` và `v2.0.0`. Mỗi lượt phát hành cũng cập nhật tag `v1`, `v2` và sinh tag chứa SHA tương ứng. Tag `latest` trỏ đến V2. Lượt chạy thủ công trên ref ngoài `releases/*` vẫn phát hành các tag này, còn tag phiên bản theo nhánh chỉ được sinh khi ref có tiền tố `releases/`.
 
 Chọn `lstm-v1` khi tạo agent trên bkservice. Với chế độ Public, đăng ký FL Server riêng cho V1. Image FL V1 công bố schema `lstm-v1` và tạo checkpoint trong `/app/checkpoints/lstm-v1-speed-zscore/`. Edge Agent lưu checkpoint riêng trong SQLite. Xem [cấu hình Edge](./edge_agent/README.md).
 

@@ -1,6 +1,7 @@
 name: Publish fl-server image to GHCR
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - 'releases/*'
@@ -22,8 +23,10 @@ jobs:
         include:
           - model: v1
             context: ./lstm_v1/fl_server
+            latest: false
           - model: v2
             context: ./gcn_lstm_v2/fl_server
+            latest: true
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -45,9 +48,9 @@ jobs:
           images: ghcr.io/bktrafficorg/bktraffic-server
           flavor: latest=false
           tags: |
-            type=match,pattern=^releases/(.+)$,group=1,value=${{ github.ref_name }},prefix=${{ matrix.model }}-
+            type=match,pattern=^releases/(.+)$,group=1,value=${{ github.ref_name }},prefix=${{ matrix.model }}.
             type=raw,value=${{ matrix.model }}
-            type=raw,value=latest,enable=${{ matrix.model == 'v2' }}
+            type=raw,value=latest,enable=${{ matrix.latest == true }}
             type=sha,format=long,prefix=${{ matrix.model }}-sha-
 
       - name: Build and push image
